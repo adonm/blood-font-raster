@@ -1,0 +1,23 @@
+Package {
+    name: "font_raster"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep {
+            name: "woff"
+            source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.1" }
+        }
+        Dep {
+            name: "shape"
+            source: .Git {
+                url: "https://knot1.tangled.sh/did:plc:uvswugzpidf7go6hapeyoqgn"
+                rev: "ae37ad24cc92e8dc81012828b6f8009e7d03afa7"
+                path: "shape"
+            }
+        }
+    ]
+    test_deps: [
+        Dep { name: "brotli", source: .Blood }
+    ]
+}
