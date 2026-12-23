@@ -948,7 +948,7 @@ test "GlyphCache respects bounded 4096-entry cap and distinguishes slots and siz
         let _ = cache.rasterize(fs, slot, 0u16, 32u32, sz)
     }
     assert cache.misses == 4105
-    assert cache.entries.len() < 4096
+    assert cache.raster_count() < 4096
     // Re-querying the most recent entry hits cache cleanly
     let _ = cache.rasterize(fs, 4u8, 0u16, 32u32, 1.0 + 104.0 * 0.25)
     assert cache.hits == 1
@@ -3116,4 +3116,144 @@ test "real AdwaitaSans prewarm_shaped, char_advance, and raster_view match direc
         let rkey = GlyphCache.raster_key(0u8, gid_g, 'g', 24.0)
         assert cache.get_raster_view(rkey) is .Some(v) && v.width == direct_rg.width && v.height == direct_rg.height && v.alpha == direct_rg.alpha
     }
+}
+
+test "ASCII cmap fast-path table matches uncached cmap binary search across all 0..128 codepoints" {
+    // 1. Format 4 synthetic TTF (delta + idRangeOffset)
+    let f4 = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    for cp in 0u32..128u32 {
+        assert f4.glyph_id(cp) == font_glyph_id_uncached(f4, cp)
+        assert f4.ascii_gids[cp.to_u64()] == font_glyph_id_uncached(f4, cp)
+        assert f4.ascii_advances[cp.to_u64()] == f4.advance_width(f4.glyph_id(cp))
+    }
+
+    // 2. Format 12 synthetic TTF
+    let f12 = Font.parse(build_synthetic_cmap12_gpos_ttf(), 0u32)?
+    for cp in 0u32..128u32 {
+        assert f12.glyph_id(cp) == font_glyph_id_uncached(f12, cp)
+        assert f12.ascii_gids[cp.to_u64()] == font_glyph_id_uncached(f12, cp)
+        assert f12.ascii_advances[cp.to_u64()] == f12.advance_width(f12.glyph_id(cp))
+    }
+
+    // 3. Real system TrueType font (AdwaitaSans) if available
+    provide { std.sys.Host } {
+        let path = "/usr/share/fonts/adwaita-sans-fonts/AdwaitaSans-Regular.ttf"
+        if (std.sys.Fs.exists(path) ?? false) {
+            let bytes = std.sys.Fs.read(path)?
+            let font = Font.parse_owned(move bytes, 0u32)?
+            for cp in 0u32..128u32 {
+                assert font.glyph_id(cp) == font_glyph_id_uncached(font, cp)
+                assert font.ascii_gids[cp.to_u64()] == font_glyph_id_uncached(font, cp)
+                assert font.ascii_advances[cp.to_u64()] == font.advance_width(font.glyph_id(cp))
+            }
+            // Verify precomputed ASCII kerning table matches general GPOS kerning for every printable pair
+            if font.ascii_kern.len() == 16384 {
+                for lc in 32u32..127u32 {
+                    let lg = font.ascii_gids[lc.to_u64()]
+                    if lg == 0u16 { continue }
+                    for rc in 32u32..127u32 {
+                        let rg = font.ascii_gids[rc.to_u64()]
+                        if rg == 0u16 { continue }
+                        let fast_k = font.ascii_kern[(lc.to_u64() << 7) | rc.to_u64()]
+                        let slow_k = font.kerning(lg, rg)
+                        assert fast_k == slow_k
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "GlyphCache open-addressed hash table growth, hits, eviction, zero-alloc bytes lookup, and zero-size fast path" {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+
+    // Zero-size & negative-size & NaN fast path returns empty RasterGlyph without touching cache
+    let r_zero = cache.rasterize(fs, 0u8, 1u16, 'A', 0.0)
+    let r_neg = cache.rasterize(fs, 0u8, 1u16, 'A', -8.0)
+    let r_nan = cache.rasterize(fs, 0u8, 1u16, 'A', 0.0 / 0.0)
+    assert r_zero.width == 0u32 && r_zero.height == 0u32 && r_zero.alpha.is_empty()
+    assert r_neg.width == 0u32 && r_neg.height == 0u32
+    assert r_nan.width == 0u32 && r_nan.height == 0u32
+    assert cache.hits == 0 && cache.misses == 0
+
+    // Empty .notdef glyph (gid 0 with empty glyf) fast path
+    let r_empty = cache.rasterize(fs, 0u8, 0u16, 0x2603u32, 20.0)
+    assert r_empty.width == 0u32 && r_empty.height == 0u32 && r_empty.alpha.is_empty()
+
+    // Exercise dynamic table growth across multiple power-of-2 doublings (256 -> 512 -> 1024)
+    for i in 0..600 {
+        let sz = 8.0 + i.to_f32() * 0.25
+        let rg = cache.rasterize(fs, 0u8, 1u16, 'A', sz)
+        assert rg.width > 0u32 && rg.height > 0u32
+    }
+    let misses_after_grow = cache.misses
+    for i in 0..600 {
+        let sz = 8.0 + i.to_f32() * 0.25
+        let key = GlyphCache.raster_key(0u8, 1u16, 'A', sz)
+        assert cache.get_raster_view(key).is_some()
+        let _ = cache.rasterize(fs, 0u8, 1u16, 'A', sz)
+    }
+    assert cache.misses == misses_after_grow
+    assert cache.hits == 600
+
+    // Zero-alloc bytes lookup & shape_cached_bytes_into parity
+    let sample = "AVfi"
+    let sample_bytes: [u8] = sample
+    let direct = fs.shape(0u8, sample, 20.0)
+    let buf: Vec<ShapedGlyph> = []
+    cache.shape_cached_bytes_into(fs, 0u8, sample_bytes, 20.0, mut buf)
+    assert buf == direct
+    assert cache.shape_misses == 1
+    let bucket = GlyphCache.shaped_bucket_key(fs, 0u8, 20.0)
+    assert cache.has_shaped_bytes(bucket, sample_bytes)
+    assert cache.get_shaped_bytes_view(bucket, sample_bytes) is .Some(v) && v.view_of().len() == direct.len()
+    cache.shape_cached_bytes_into(fs, 0u8, sample_bytes, 20.0, mut buf)
+    assert buf == direct
+    assert cache.shape_hits == 1
+    assert cache.shape_misses == 1
+}
+
+test "FaceSet bold, italic, bold-italic, and monospace slot fallback plus WOFF memory reuse" {
+    let f_reg = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let f_bold = Font.parse(build_synthetic_ttf(2048u16, true), 0u32)?
+    let f_ital = Font.parse(build_synthetic_cmap12_gpos_ttf(), 0u32)?
+
+    let fs = FaceSet.new()
+    fs.set_face(0u8, f_reg)
+    fs.set_face(4u8, f_bold)
+
+    // SLOT_MONO_BOLD (7) falls back to SLOT_MONO (4) rather than Regular (0) when MonoBold is unloaded
+    let m_mb = fs.metrics(7u8, 20.0)
+    let m_mono = fs.metrics(4u8, 20.0)
+    assert m_mb == m_mono
+
+    // Custom family with regular + italic + bold-italic style registration & fallback
+    let s_r = fs.register_family_style("Editorial", FamilyStyle {}, f_reg)
+    let s_i = fs.register_family_style("Editorial", FamilyStyle { italic: true }, f_ital)
+    let s_bi = fs.register_family_style("Editorial", FamilyStyle { bold: true, italic: true }, f_bold)
+    assert s_r != s_i && s_i != s_bi && s_r != s_bi
+
+    assert fs.resolve_family_slot("Editorial", FamilyStyle {}) == s_r
+    assert fs.resolve_family_slot("Editorial", FamilyStyle { italic: true }) == s_i
+    assert fs.resolve_family_slot("Editorial", FamilyStyle { bold: true, italic: true }) == s_bi
+    // Requesting bold-only falls back to bold-italic (preserving bold) before regular
+    assert fs.resolve_family_slot("Editorial", FamilyStyle { bold: true }) == s_bi
+
+    // Verify italic system font path helpers are non-empty
+    assert !default_italic_paths().is_empty()
+    assert !default_mono_italic_paths().is_empty()
+
+    // WOFF1 memory reuse via decode_woff1_into & decode_woff_into
+    let ttf_raw = build_synthetic_ttf(1000u16, false)
+    let woff1_packed = pack_sfnt_to_woff1(ttf_raw, true)
+    let reusable: Vec<u8> = Vec.with_capacity(4096)
+    decode_woff1_into(woff1_packed.0.view_of(), mut reusable)?
+    assert !reusable.is_empty()
+    let f_from_reused = Font.parse(reusable.view_of(), 0u32)?
+    assert f_from_reused.units_per_em == 1000u16
+    decode_woff_into(ttf_raw.view_of(), mut reusable)?
+    assert reusable == ttf_raw
 }

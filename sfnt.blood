@@ -18,11 +18,17 @@ const TAG_GLYF: u32 = 0x676C7966u32
 const TAG_KERN: u32 = 0x6B65726Eu32
 const TAG_GPOS: u32 = 0x47504F53u32
 const TAG_GSUB: u32 = 0x47535542u32
+const TAG_MORX: u32 = 0x6D6F7278u32
+const TAG_KERX: u32 = 0x6B657278u32
 
 const TAG_SCRIPT_DFLT: u32 = 0x44464C54u32
 const TAG_SCRIPT_LATN: u32 = 0x6C61746Eu32
 const TAG_FEAT_KERN: u32 = 0x6B65726Eu32
 const TAG_FEAT_LIGA: u32 = 0x6C696761u32
+const TAG_FEAT_CALT: u32 = 0x63616C74u32
+const TAG_FEAT_CLIG: u32 = 0x636C6967u32
+const TAG_FEAT_RCLT: u32 = 0x72636C74u32
+const TAG_FEAT_RLIG: u32 = 0x726C6967u32
 
 const CMAP_KIND_NONE: u8 = 0u8
 const CMAP_KIND_FMT0: u8 = 1u8
@@ -100,6 +106,10 @@ priv struct GposClassSub {
     s1: u64 = 0
     vf1: u16 = 0u16
     vf2: u16 = 0u16
+    has_x1: bool = false
+    off_x1: u64 = 0
+    has_x2: bool = false
+    off_x2: u64 = 0
 }
 
 priv enum GposSubtable {
@@ -122,11 +132,6 @@ priv struct OutlinePoint {
     x: f32 = 0.0
     y: f32 = 0.0
     on_curve: bool = true
-}
-
-priv struct GlyphOutline {
-    points: Vec<OutlinePoint> = []
-    contour_ends: Vec<u32> = []
 }
 
 // ── Safe Big-Endian Binary Readers ───────────────────────────────────────────
@@ -354,11 +359,14 @@ priv fn parse_sfnt(bytes: [u8], face_index: u32) -> Font fails { Error } {
     // 10. Optional: GSUB ('liga' LigatureSubst Format 1 + Extension LookupType 7/9)
     let ligatures: Vec<LigatureRule> = []
     let ligature_index: Map<u16, Vec<u32>> = Map.new()
-    if find_table(dir, TAG_GSUB) is .Some(gsub_span) {
+    let gsub_span_opt = find_table(dir, TAG_GSUB)
+    if gsub_span_opt is .Some(gsub_span) {
         if has_bytes(bytes, gsub_span.offset, gsub_span.length) {
             parse_gsub(bytes, gsub_span, mut ligatures, mut ligature_index)
         }
     }
+
+    let has_aat_layout = find_table(dir, TAG_MORX).is_some() || find_table(dir, TAG_KERX).is_some()
 
     let font = Font {
         units_per_em
@@ -387,9 +395,41 @@ priv fn parse_sfnt(bytes: [u8], face_index: u32) -> Font fails { Error } {
         ligature_index
     }
 
-    // Populate ASCII fast-path lookup table (0..128)
+    // Populate O(1) ASCII glyph-index, advance-width, and ligature-starter bitmasks (0..128)
+    let liga_lo: u64 = 0u64
+    let liga_hi: u64 = 0u64
     for c in 0u32..128u32 {
-        font.ascii_gids[c.to_u64()] = font_glyph_id_uncached(font, c)
+        let cu = c.to_u64()
+        let gid = font_glyph_id_uncached(font, c)
+        font.ascii_gids[cu] = gid
+        font.ascii_advances[cu] = font_advance_width(font, gid)
+        if gid != 0u16 && font.ligature_index.contains(gid) {
+            if cu < 64 {
+                liga_lo |= 1u64 << cu
+            } else {
+                liga_hi |= 1u64 << (cu - 64)
+            }
+        }
+    }
+    font.ascii_liga_lo = liga_lo
+    font.ascii_liga_hi = liga_hi
+
+    // Compute exact 128-bit mask of ASCII chars covered by contextual GSUB features (calt/clig/rclt/rlig)
+    // or Apple AAT tables so non-affected pure-ASCII runs can skip opening `shape.Face`.
+    if has_aat_layout {
+        font.ascii_complex_lo = std.u64.MAX
+        font.ascii_complex_hi = std.u64.MAX
+    } else if gsub_span_opt is .Some(gsub_span) {
+        if has_bytes(bytes, gsub_span.offset, gsub_span.length) {
+            let (clo, chi) = collect_ascii_complex_gsub_mask(bytes, gsub_span, font.ascii_gids)
+            font.ascii_complex_lo = clo
+            font.ascii_complex_hi = chi
+        }
+    }
+
+    // Precompute O(1) 128x128 ASCII kerning table once at parse time when kerning exists
+    if !font.gpos_lookups.is_empty() || !font.kern_pairs.is_empty() {
+        font.ascii_kern = build_ascii_kern_table(bytes, font)
     }
 
     // Cap-height fallback: inspect 'H' glyph bbox yMax, else 0.72 * units_per_em
@@ -1066,6 +1106,10 @@ priv fn parse_gpos_pair_pos(bytes: [u8], sub_abs: u64, table_end: u64) -> Option
         if sub_abs + 16 + total_cells * stride > table_end { return .None }
         let .Some(class1) = parse_class_def(bytes, sub_abs + cd1_rel.to_u64(), table_end) else { return .None }
         let .Some(class2) = parse_class_def(bytes, sub_abs + cd2_rel.to_u64(), table_end) else { return .None }
+        let has_x1 = (vf1 & 0x0004u16) != 0u16
+        let off_x1 = if has_x1 { popcount_u16(vf1 & 0x0003u16) * 2 } else { 0 }
+        let has_x2 = (vf2 & 0x0004u16) != 0u16
+        let off_x2 = if has_x2 { s1 + popcount_u16(vf2 & 0x0003u16) * 2 } else { 0 }
         return .Some(.Classes(GposClassSub {
             coverage: cov
             class1
@@ -1077,6 +1121,10 @@ priv fn parse_gpos_pair_pos(bytes: [u8], sub_abs: u64, table_end: u64) -> Option
             s1
             vf1
             vf2
+            has_x1
+            off_x1
+            has_x2
+            off_x2
         }))
     }
 
@@ -1306,8 +1354,16 @@ priv fn gpos_subtable_kern(sfnt: [u8], sub: GposSubtable, left_gid: u16, right_g
             let idx = c1.to_u64() * cs.class2_count.to_u64() + c2.to_u64()
             let rpos = cs.values_offset + idx * cs.stride
             if !has_bytes(sfnt, rpos, cs.stride) { return .Some(0) }
-            let d1 = value_record_x_advance(sfnt, rpos, cs.vf1).to_i32()
-            let d2 = value_record_x_advance(sfnt, rpos + cs.s1, cs.vf2).to_i32()
+            let d1 = if cs.has_x1 {
+                ((sfnt[rpos + cs.off_x1].to_u16() << 8u16) | sfnt[rpos + cs.off_x1 + 1].to_u16()).to_i16().to_i32()
+            } else {
+                0
+            }
+            let d2 = if cs.has_x2 {
+                ((sfnt[rpos + cs.off_x2].to_u16() << 8u16) | sfnt[rpos + cs.off_x2 + 1].to_u16()).to_i16().to_i32()
+            } else {
+                0
+            }
             .Some(std.num.clamp(d1 + d2, -32768, 32767).to_i16())
         }
     }
@@ -1358,7 +1414,252 @@ priv fn font_match_ligature(f: Font, gids: [u16], start: u64) -> Option<(u16, u6
     .None
 }
 
-// ── On-Demand TrueType glyf Outline Decoder (Simple + Composite) ─────────────
+priv fn mark_cov_ascii_bits(
+    cov: CoverageTable,
+    ascii_gids: [u16; 128],
+    mut mask_lo: u64,
+    mut mask_hi: u64,
+) {
+    for c in 32u64..127u64 {
+        let gid = ascii_gids[c]
+        if gid != 0u16 && coverage_contains(cov, gid) {
+            if c < 64 {
+                mask_lo |= 1u64 << c
+            } else {
+                mask_hi |= 1u64 << (c - 64)
+            }
+        }
+    }
+}
+
+priv fn collect_ascii_complex_gsub_mask(
+    bytes: [u8],
+    span: TableSpan,
+    ascii_gids: [u16; 128],
+) -> (u64, u64) {
+    if span.length < 10 { return (0u64, 0u64) }
+    let table_off = span.offset
+    let table_end = span.offset + span.length
+    let .Some(major) = try_u16_be(bytes, table_off) else { return (0u64, 0u64) }
+    if major != 1u16 { return (0u64, 0u64) }
+    let .Some(sl_rel) = try_u16_be(bytes, table_off + 4) else { return (0u64, 0u64) }
+    let .Some(fl_rel) = try_u16_be(bytes, table_off + 6) else { return (0u64, 0u64) }
+    let .Some(ll_rel) = try_u16_be(bytes, table_off + 8) else { return (0u64, 0u64) }
+
+    let ll_abs = table_off + ll_rel.to_u64()
+    if ll_abs + 2 > table_end { return (0u64, 0u64) }
+    let .Some(lookup_count) = try_u16_be(bytes, ll_abs) else { return (0u64, 0u64) }
+    let lc = lookup_count.to_u64()
+    if ll_abs + 2 + lc * 2 > table_end { return (0u64, 0u64) }
+
+    let features: [u32; 4] = [TAG_FEAT_CALT, TAG_FEAT_CLIG, TAG_FEAT_RCLT, TAG_FEAT_RLIG]
+    let mask_lo: u64 = 0u64
+    let mask_hi: u64 = 0u64
+    for feat in features {
+        let lidxs = collect_feature_lookups(
+            bytes,
+            table_off,
+            table_end,
+            sl_rel.to_u64(),
+            fl_rel.to_u64(),
+            feat,
+        )
+        for li in lidxs {
+            if li.to_u64() >= lc { continue }
+            let .Some(lrel) = try_u16_be(bytes, ll_abs + 2 + li.to_u64() * 2) else { continue }
+            let l_abs = ll_abs + lrel.to_u64()
+            if l_abs + 6 > table_end { continue }
+            let .Some(ltype) = try_u16_be(bytes, l_abs) else { continue }
+            let .Some(sc_u16) = try_u16_be(bytes, l_abs + 4) else { continue }
+            let sc = sc_u16.to_u64()
+            if l_abs + 6 + sc * 2 > table_end { continue }
+
+            for si in 0..sc {
+                let .Some(srel) = try_u16_be(bytes, l_abs + 6 + si * 2) else { continue }
+                let sub_abs = l_abs + srel.to_u64()
+                let eff_type = ltype
+                if eff_type == 7u16 || eff_type == 9u16 {
+                    if sub_abs + 8 > table_end { continue }
+                    let .Some(efmt) = try_u16_be(bytes, sub_abs) else { continue }
+                    let .Some(etype) = try_u16_be(bytes, sub_abs + 2) else { continue }
+                    let .Some(eoff) = try_u32_be(bytes, sub_abs + 4) else { continue }
+                    if efmt != 1u16 { continue }
+                    eff_type = etype
+                    sub_abs += eoff.to_u64()
+                }
+                if sub_abs + 4 > table_end { continue }
+                let .Some(fmt) = try_u16_be(bytes, sub_abs) else { continue }
+                if eff_type == 6u16 && fmt == 3u16 {
+                    // ChainContextSubst Format 3: skip backtrack coverages, inspect inputCoverage[0]
+                    let .Some(bc) = try_u16_be(bytes, sub_abs + 2) else { continue }
+                    let in_pos = sub_abs + 4 + bc.to_u64() * 2
+                    if in_pos + 4 > table_end { continue }
+                    let .Some(ic) = try_u16_be(bytes, in_pos) else { continue }
+                    if ic == 0u16 { continue }
+                    let .Some(cov_rel) = try_u16_be(bytes, in_pos + 2) else { continue }
+                    if parse_coverage(bytes, sub_abs + cov_rel.to_u64(), table_end) is .Some(cov) {
+                        mark_cov_ascii_bits(cov, ascii_gids, mut mask_lo, mut mask_hi)
+                    }
+                } else if eff_type == 5u16 && fmt == 3u16 {
+                    // ContextSubst Format 3: coverage[0] at +6
+                    if sub_abs + 8 > table_end { continue }
+                    let .Some(gc) = try_u16_be(bytes, sub_abs + 2) else { continue }
+                    if gc == 0u16 { continue }
+                    let .Some(cov_rel) = try_u16_be(bytes, sub_abs + 6) else { continue }
+                    if parse_coverage(bytes, sub_abs + cov_rel.to_u64(), table_end) is .Some(cov) {
+                        mark_cov_ascii_bits(cov, ascii_gids, mut mask_lo, mut mask_hi)
+                    }
+                } else if eff_type >= 1u16 && eff_type <= 8u16 {
+                    let .Some(cov_rel) = try_u16_be(bytes, sub_abs + 2) else { continue }
+                    if parse_coverage(bytes, sub_abs + cov_rel.to_u64(), table_end) is .Some(cov) {
+                        mark_cov_ascii_bits(cov, ascii_gids, mut mask_lo, mut mask_hi)
+                    }
+                }
+            }
+        }
+    }
+    (mask_lo, mask_hi)
+}
+
+priv fn build_ascii_kern_table(sfnt: [u8], f: Font) -> Vec<i16> {
+    let tbl: Vec<i16> = Vec.filled(128 * 128, 0)
+    let any_nonzero = false
+
+    // Map ASCII glyph IDs back to their ASCII codepoints (handle multiple ASCII sharing a gid via small scan)
+    let gid_to_ascii: Map<u16, u8> = Map.new()
+    for c in 32u64..127u64 {
+        let g = f.ascii_gids[c]
+        if g != 0u16 && !gid_to_ascii.contains(g) {
+            gid_to_ascii.insert(g, c.to_u8())
+        }
+    }
+
+    if !f.gpos_lookups.is_empty() {
+        for lookup in f.gpos_lookups {
+            // Per-pair applied flags for this lookup (first matching subtable wins in OpenType GPOS)
+            let applied_row: [u64; 256] = [0u64; 256]
+            for sub in lookup.subtables {
+                match sub {
+                    .Pairs(pairs) => {
+                        for lc in 32u64..127u64 {
+                            let lg = f.ascii_gids[lc]
+                            if lg == 0u16 { continue }
+                            let base_key = lg.to_u32() << 16u32
+                            // Binary search lower bound for lg
+                            let lo: u64 = 0
+                            let hi: u64 = pairs.len()
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2
+                                if pairs[mid].key < base_key { lo = mid + 1 } else { hi = mid }
+                            }
+                            let idx = lo
+                            while idx < pairs.len() && (pairs[idx].key >> 16u32) == lg.to_u32() {
+                                let rg = (pairs[idx].key & 0xFFFFu32).to_u16()
+                                if gid_to_ascii.lookup(rg) is .Some(rc_u8) {
+                                    let rc = rc_u8.to_u64()
+                                    let word = lc * 2 + (rc >> 6)
+                                    let bit = 1u64 << (rc & 63)
+                                    if (applied_row[word] & bit) == 0u64 {
+                                        applied_row[word] |= bit
+                                        let v = pairs[idx].value
+                                        if v != 0 {
+                                            let cell = lc * 128 + rc
+                                            let sum = tbl[cell].to_i32() + v.to_i32()
+                                            tbl[cell] = std.num.clamp(sum, -32768, 32767).to_i16()
+                                            any_nonzero = true
+                                        }
+                                    }
+                                }
+                                idx += 1
+                            }
+                        }
+                    }
+                    .Classes(cs) => {
+                        let cov_ok: [bool; 128] = [false; 128]
+                        let c1_arr: [u16; 128] = [0u16; 128]
+                        let c2_arr: [u16; 128] = [0u16; 128]
+                        for c in 32u64..127u64 {
+                            let g = f.ascii_gids[c]
+                            if g != 0u16 {
+                                cov_ok[c] = coverage_contains(cs.coverage, g)
+                                if cov_ok[c] {
+                                    c1_arr[c] = class_def_lookup(cs.class1, g)
+                                }
+                                c2_arr[c] = class_def_lookup(cs.class2, g)
+                            }
+                        }
+                        let c2_cnt = cs.class2_count.to_u64()
+                        for lc in 32u64..127u64 {
+                            if !cov_ok[lc] { continue }
+                            let c1 = c1_arr[lc]
+                            if c1 >= cs.class1_count { continue }
+                            let row_off = cs.values_offset + c1.to_u64() * c2_cnt * cs.stride
+                            let tbl_row = lc * 128
+                            for rc in 32u64..127u64 {
+                                if f.ascii_gids[rc] == 0u16 { continue }
+                                let word = lc * 2 + (rc >> 6)
+                                let bit = 1u64 << (rc & 63)
+                                if (applied_row[word] & bit) != 0u64 { continue }
+                                applied_row[word] |= bit
+                                let c2 = c2_arr[rc]
+                                if c2 >= cs.class2_count { continue }
+                                let rpos = row_off + c2.to_u64() * cs.stride
+                                if !has_bytes(sfnt, rpos, cs.stride) { continue }
+                                let d1 = if cs.has_x1 {
+                                    ((sfnt[rpos + cs.off_x1].to_u16() << 8u16) | sfnt[rpos + cs.off_x1 + 1].to_u16()).to_i16().to_i32()
+                                } else {
+                                    0
+                                }
+                                let d2 = if cs.has_x2 {
+                                    ((sfnt[rpos + cs.off_x2].to_u16() << 8u16) | sfnt[rpos + cs.off_x2 + 1].to_u16()).to_i16().to_i32()
+                                } else {
+                                    0
+                                }
+                                let delta = d1 + d2
+                                if delta != 0 {
+                                    let cell = tbl_row + rc
+                                    let sum = tbl[cell].to_i32() + delta
+                                    tbl[cell] = std.num.clamp(sum, -32768, 32767).to_i16()
+                                    any_nonzero = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if !f.kern_pairs.is_empty() {
+        let pairs = f.kern_pairs.view_of()
+        for lc in 32u64..127u64 {
+            let lg = f.ascii_gids[lc]
+            if lg == 0u16 { continue }
+            let base_key = lg.to_u32() << 16u32
+            let lo: u64 = 0
+            let hi: u64 = pairs.len()
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if pairs[mid].key < base_key { lo = mid + 1 } else { hi = mid }
+            }
+            let idx = lo
+            while idx < pairs.len() && (pairs[idx].key >> 16u32) == lg.to_u32() {
+                let rg = (pairs[idx].key & 0xFFFFu32).to_u16()
+                if gid_to_ascii.lookup(rg) is .Some(rc_u8) {
+                    let v = pairs[idx].value
+                    if v != 0 {
+                        tbl[lc * 128 + rc_u8.to_u64()] = v
+                        any_nonzero = true
+                    }
+                }
+                idx += 1
+            }
+        }
+    }
+
+    if !any_nonzero { return [] }
+    tbl
+}
+
+// ── On-Demand TrueType glyf Outline Decoder (Simple + Composite, Zero-Alloc Scratch) ─
 
 priv fn glyf_header_ymax_slice(glyf: [u8], loca_offsets: [u32], gid: u16) -> Option<i16> {
     let idx = gid.to_u64()
@@ -1369,17 +1670,26 @@ priv fn glyf_header_ymax_slice(glyf: [u8], loca_offsets: [u32], gid: u16) -> Opt
     try_i16_be(glyf, start + 8)
 }
 
-priv fn decode_glyph_outline(f: Font, gid: u16) -> GlyphOutline {
-    let out = GlyphOutline {}
-    if f.glyf_length == 0 || !has_bytes(f.sfnt_bytes, f.glyf_offset, f.glyf_length) {
-        return out
-    }
-    let glyf = f.sfnt_bytes.view_of()[f.glyf_offset..f.glyf_offset + f.glyf_length]
-    decode_glyph_into(f, glyf, gid, 0u32, mut out)
-    out
+priv fn font_has_glyf_outline(f: Font, gid: u16) -> bool {
+    if f.glyf_length == 0 { return false }
+    let idx = gid.to_u64()
+    if idx + 1 >= f.loca_offsets.len() { return false }
+    let start = f.loca_offsets[idx].to_u64()
+    let end = f.loca_offsets[idx + 1].to_u64()
+    start < end && end - start >= 10 && end <= f.glyf_length
 }
 
-priv fn decode_glyph_into(f: Font, glyf: [u8], gid: u16, depth: u32, mut out: GlyphOutline) {
+priv fn decode_glyph_into_scratch(f: Font, gid: u16, mut scratch: RasterScratch) {
+    scratch.points.clear()
+    scratch.contour_ends.clear()
+    if f.glyf_length == 0 || !has_bytes(f.sfnt_bytes, f.glyf_offset, f.glyf_length) {
+        return
+    }
+    let glyf = f.sfnt_bytes.view_of()[f.glyf_offset..f.glyf_offset + f.glyf_length]
+    decode_glyph_rec(f, glyf, gid, 0u32, mut scratch)
+}
+
+priv fn decode_glyph_rec(f: Font, glyf: [u8], gid: u16, depth: u32, mut scratch: RasterScratch) {
     if depth >= MAX_COMPOSITE_DEPTH { return }
     let idx = gid.to_u64()
     if idx + 1 >= f.loca_offsets.len() { return }
@@ -1387,126 +1697,159 @@ priv fn decode_glyph_into(f: Font, glyf: [u8], gid: u16, depth: u32, mut out: Gl
     let end = f.loca_offsets[idx + 1].to_u64()
     if start >= end || end > glyf.len() || end - start < 10 { return }
 
-    let .Some(num_contours) = try_i16_be(glyf, start) else { return }
+    let num_contours = ((glyf[start].to_u16() << 8u16) | glyf[start + 1].to_u16()).to_i16()
     if num_contours == 0 { return }
     if num_contours > 0 {
-        decode_simple_glyph(glyf, start, end, num_contours.to_u64(), mut out)
+        decode_simple_glyph_scratch(glyf, start, end, num_contours.to_u64(), mut scratch)
     } else {
-        decode_composite_glyph(f, glyf, start, end, depth, mut out)
+        decode_composite_glyph_scratch(f, glyf, start, end, depth, mut scratch)
     }
 }
 
-priv fn decode_simple_glyph(
+@overflow(wrap)
+priv fn decode_simple_glyph_scratch(
     glyf: [u8],
     start: u64,
     end: u64,
     nc: u64,
-    mut out: GlyphOutline,
+    mut scratch: RasterScratch,
 ) {
     let pos = start + 10
     if pos + nc * 2 + 2 > end { return }
 
-    let ends: Vec<u16> = Vec.with_capacity(nc)
+    let saved_pts = scratch.points.len()
+    let saved_ends = scratch.contour_ends.len()
+    let base_pt = saved_pts.to_u32()
+
+    scratch.contour_ends.reserve(nc)
     let prev_end: u16 = 0u16
     for i in 0..nc {
-        let .Some(ep) = try_u16_be(glyf, pos + i * 2) else { return }
-        if i > 0 && ep < prev_end { return }
+        let p = pos + i * 2
+        let ep = (glyf[p].to_u16() << 8u16) | glyf[p + 1].to_u16()
+        if i > 0 && ep < prev_end {
+            scratch.contour_ends.truncate(saved_ends)
+            return
+        }
         prev_end = ep
-        ends.push(ep)
+        scratch.contour_ends.push(base_pt + ep.to_u32())
     }
     pos += nc * 2
 
     let num_points = prev_end.to_u64() + 1
-    if num_points > MAX_GLYPH_POINTS { return }
+    if num_points > MAX_GLYPH_POINTS {
+        scratch.contour_ends.truncate(saved_ends)
+        return
+    }
 
-    let .Some(inst_len) = try_u16_be(glyf, pos) else { return }
+    let inst_len = (glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()
     pos += 2 + inst_len.to_u64()
-    if pos > end { return }
+    if pos > end {
+        scratch.contour_ends.truncate(saved_ends)
+        return
+    }
 
-    // 1. Decode flags with REPEAT_FLAG expansion
-    let flags: Vec<u8> = Vec.with_capacity(num_points)
-    while flags.len() < num_points {
-        if pos >= end { return }
+    // 1. Decode flags with REPEAT_FLAG expansion into reusable scratch.flags
+    scratch.flags.clear()
+    scratch.flags.reserve(num_points)
+    while scratch.flags.len() < num_points {
+        if pos >= end {
+            scratch.contour_ends.truncate(saved_ends)
+            return
+        }
         let flag = glyf[pos]
         pos += 1
-        flags.push(flag)
+        scratch.flags.push(flag)
         if (flag & 0x08u8) != 0u8 {
-            if pos >= end { return }
+            if pos >= end {
+                scratch.contour_ends.truncate(saved_ends)
+                return
+            }
             let rep = glyf[pos].to_u64()
             pos += 1
-            for _ in 0..rep {
-                if flags.len() >= num_points { break }
-                flags.push(flag)
+            let rem = num_points - scratch.flags.len()
+            let take = if rep < rem { rep } else { rem }
+            for _ in 0..take {
+                scratch.flags.push(flag)
             }
         }
     }
 
-    // 2. Decode delta X coordinates
-    let xs: Vec<i32> = Vec.with_capacity(num_points)
+    // 2. Decode delta X directly into scratch.points (with on_curve from flags)
+    scratch.points.reserve(num_points)
     let cur_x: i32 = 0
-    for flag in flags {
+    for i in 0..num_points {
+        let flag = scratch.flags[i]
         let x_short = (flag & 0x02u8) != 0u8
         let x_same_pos = (flag & 0x10u8) != 0u8
         if x_short {
-            if pos >= end { return }
+            if pos >= end {
+                scratch.points.truncate(saved_pts)
+                scratch.contour_ends.truncate(saved_ends)
+                return
+            }
             let dx = glyf[pos].to_i32()
             pos += 1
             cur_x = if x_same_pos { cur_x + dx } else { cur_x - dx }
         } else if !x_same_pos {
-            if pos + 2 > end { return }
-            let .Some(dx16) = try_i16_be(glyf, pos) else { return }
+            if pos + 2 > end {
+                scratch.points.truncate(saved_pts)
+                scratch.contour_ends.truncate(saved_ends)
+                return
+            }
+            let dx16 = ((glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()).to_i16()
             pos += 2
             cur_x += dx16.to_i32()
         }
-        xs.push(cur_x)
+        scratch.points.push(OutlinePoint {
+            x: cur_x.to_f32()
+            y: 0.0
+            on_curve: (flag & 0x01u8) != 0u8
+        })
     }
 
-    // 3. Decode delta Y coordinates
-    let ys: Vec<i32> = Vec.with_capacity(num_points)
+    // 3. Decode delta Y in-place into scratch.points[saved_pts..]
     let cur_y: i32 = 0
-    for flag in flags {
+    for i in 0..num_points {
+        let flag = scratch.flags[i]
         let y_short = (flag & 0x04u8) != 0u8
         let y_same_pos = (flag & 0x20u8) != 0u8
         if y_short {
-            if pos >= end { return }
+            if pos >= end {
+                scratch.points.truncate(saved_pts)
+                scratch.contour_ends.truncate(saved_ends)
+                return
+            }
             let dy = glyf[pos].to_i32()
             pos += 1
             cur_y = if y_same_pos { cur_y + dy } else { cur_y - dy }
         } else if !y_same_pos {
-            if pos + 2 > end { return }
-            let .Some(dy16) = try_i16_be(glyf, pos) else { return }
+            if pos + 2 > end {
+                scratch.points.truncate(saved_pts)
+                scratch.contour_ends.truncate(saved_ends)
+                return
+            }
+            let dy16 = ((glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()).to_i16()
             pos += 2
             cur_y += dy16.to_i32()
         }
-        ys.push(cur_y)
-    }
-
-    let base_pt = out.points.len().to_u32()
-    for i in 0..num_points {
-        out.points.push(OutlinePoint {
-            x: xs[i].to_f32()
-            y: ys[i].to_f32()
-            on_curve: (flags[i] & 0x01u8) != 0u8
-        })
-    }
-    for ep in ends {
-        out.contour_ends.push(base_pt + ep.to_u32())
+        scratch.points[saved_pts + i].y = cur_y.to_f32()
     }
 }
 
-priv fn decode_composite_glyph(
+priv fn decode_composite_glyph_scratch(
     f: Font,
     glyf: [u8],
     start: u64,
     end: u64,
     depth: u32,
-    mut out: GlyphOutline,
+    mut scratch: RasterScratch,
 ) {
+    let parent_base = scratch.points.len()
     let pos = start + 10
     loop {
         if pos + 4 > end { break }
-        let .Some(flags) = try_u16_be(glyf, pos) else { break }
-        let .Some(comp_gid) = try_u16_be(glyf, pos + 2) else { break }
+        let flags = (glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()
+        let comp_gid = (glyf[pos + 2].to_u16() << 8u16) | glyf[pos + 3].to_u16()
         pos += 4
 
         let args_are_words = (flags & 0x0001u16) != 0u16
@@ -1524,8 +1867,8 @@ priv fn decode_composite_glyph(
 
         if args_are_words {
             if pos + 4 > end { break }
-            let .Some(w1) = try_u16_be(glyf, pos) else { break }
-            let .Some(w2) = try_u16_be(glyf, pos + 2) else { break }
+            let w1 = (glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()
+            let w2 = (glyf[pos + 2].to_u16() << 8u16) | glyf[pos + 3].to_u16()
             pos += 4
             arg1_s = w1.to_i16().to_i32()
             arg2_s = w2.to_i16().to_i32()
@@ -1533,8 +1876,8 @@ priv fn decode_composite_glyph(
             arg2_u = w2.to_u64()
         } else {
             if pos + 2 > end { break }
-            let .Some(b1) = try_u8(glyf, pos) else { break }
-            let .Some(b2) = try_u8(glyf, pos + 1) else { break }
+            let b1 = glyf[pos]
+            let b2 = glyf[pos + 1]
             pos += 2
             arg1_s = b1.to_i8().to_i32()
             arg2_s = b2.to_i8().to_i32()
@@ -1549,24 +1892,24 @@ priv fn decode_composite_glyph(
         let d: f32 = 1.0
         if has_scale {
             if pos + 2 > end { break }
-            let .Some(s) = try_i16_be(glyf, pos) else { break }
+            let s = ((glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()).to_i16()
             pos += 2
             let sf = s.to_f32() / 16384.0
             a = sf
             d = sf
         } else if has_xy_scale {
             if pos + 4 > end { break }
-            let .Some(sx) = try_i16_be(glyf, pos) else { break }
-            let .Some(sy) = try_i16_be(glyf, pos + 2) else { break }
+            let sx = ((glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()).to_i16()
+            let sy = ((glyf[pos + 2].to_u16() << 8u16) | glyf[pos + 3].to_u16()).to_i16()
             pos += 4
             a = sx.to_f32() / 16384.0
             d = sy.to_f32() / 16384.0
         } else if has_two_by_two {
             if pos + 8 > end { break }
-            let .Some(m00) = try_i16_be(glyf, pos) else { break }
-            let .Some(m01) = try_i16_be(glyf, pos + 2) else { break }
-            let .Some(m10) = try_i16_be(glyf, pos + 4) else { break }
-            let .Some(m11) = try_i16_be(glyf, pos + 6) else { break }
+            let m00 = ((glyf[pos].to_u16() << 8u16) | glyf[pos + 1].to_u16()).to_i16()
+            let m01 = ((glyf[pos + 2].to_u16() << 8u16) | glyf[pos + 3].to_u16()).to_i16()
+            let m10 = ((glyf[pos + 4].to_u16() << 8u16) | glyf[pos + 5].to_u16()).to_i16()
+            let m11 = ((glyf[pos + 6].to_u16() << 8u16) | glyf[pos + 7].to_u16()).to_i16()
             pos += 8
             a = m00.to_f32() / 16384.0
             b = m01.to_f32() / 16384.0
@@ -1574,12 +1917,16 @@ priv fn decode_composite_glyph(
             d = m11.to_f32() / 16384.0
         }
 
-        let comp = GlyphOutline {}
-        decode_glyph_into(f, glyf, comp_gid, depth + 1u32, mut comp)
+        // Decode component directly into scratch.points[comp_start..] and transform in-place!
+        let comp_start = scratch.points.len()
+        decode_glyph_rec(f, glyf, comp_gid, depth + 1u32, mut scratch)
+        let comp_end = scratch.points.len()
 
-        if !comp.points.is_empty() {
+        if comp_end > comp_start {
             let dx: f32 = 0.0
             let dy: f32 = 0.0
+            let parent_len = comp_start - parent_base
+            let comp_len = comp_end - comp_start
             if args_are_xy {
                 if scaled_offset {
                     dx = arg1_s.to_f32() * a + arg2_s.to_f32() * c
@@ -1588,25 +1935,24 @@ priv fn decode_composite_glyph(
                     dx = arg1_s.to_f32()
                     dy = arg2_s.to_f32()
                 }
-            } else if arg1_u < out.points.len() && arg2_u < comp.points.len() {
-                let p_parent = out.points[arg1_u]
-                let p_child = comp.points[arg2_u]
+            } else if arg1_u < parent_len && arg2_u < comp_len {
+                let p_parent = scratch.points[parent_base + arg1_u]
+                let p_child = scratch.points[comp_start + arg2_u]
                 let cx = p_child.x * a + p_child.y * c
                 let cy = p_child.x * b + p_child.y * d
                 dx = p_parent.x - cx
                 dy = p_parent.y - cy
             }
 
-            let base_pt = out.points.len().to_u32()
-            for pt in comp.points {
-                out.points.push(OutlinePoint {
-                    x: pt.x * a + pt.y * c + dx
-                    y: pt.x * b + pt.y * d + dy
-                    on_curve: pt.on_curve
-                })
-            }
-            for ce in comp.contour_ends {
-                out.contour_ends.push(base_pt + ce)
+            if a != 1.0 || b != 0.0 || c != 0.0 || d != 1.0 || dx != 0.0 || dy != 0.0 {
+                for i in comp_start..comp_end {
+                    let pt = scratch.points[i]
+                    scratch.points[i] = OutlinePoint {
+                        x: pt.x * a + pt.y * c + dx
+                        y: pt.x * b + pt.y * d + dy
+                        on_curve: pt.on_curve
+                    }
+                }
             }
         }
 

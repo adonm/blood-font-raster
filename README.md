@@ -20,10 +20,10 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI, zero `un
 
 ## Installation
 
-Add `font_raster` to your Blood package (targets Blood `v0.0.19`):
+Add `font_raster` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
-blood pkg add --name font_raster github:adonm/blood-font-raster@v0.1.0
+blood pkg add --name font_raster github:adonm/blood-font-raster@v0.2.0
 ```
 
 Or add it directly in `package.blood`:
@@ -32,7 +32,7 @@ Or add it directly in `package.blood`:
 deps: [
     Dep {
         name: "font_raster"
-        source: .Git { url: "https://github.com/adonm/blood-font-raster.git", tag: "v0.1.0" }
+        source: .Git { url: "https://github.com/adonm/blood-font-raster.git", tag: "v0.2.0" }
     }
 ]
 ```
@@ -69,13 +69,13 @@ for g in shaped {
 | Symbol | Description |
 |---|---|
 | `Error`, `Error.message` | Typed SFNT/WOFF parsing errors (`Truncated`, `InvalidMagic`, `MissingTable`, `UnsupportedFormat`) |
-| `is_woff1`, `is_woff2`, `decode_woff1`, `decode_woff2` | WOFF 1.0/2.0 detection and SFNT decoding helpers |
-| `Font`, `Font.parse`, `Font.parse_owned` | Parse `.ttf`/`.otf`/`.ttc`/`.woff`/`.woff2` font faces |
+| `is_woff1`, `is_woff2`, `decode_woff1`, `decode_woff2`, `decode_woff1_into`, `decode_woff2_into`, `decode_woff_into` | WOFF 1.0/2.0 detection and buffer-reusing SFNT decoding helpers |
+| `Font`, `Font.parse`, `Font.parse_owned` | Parse `.ttf`/`.otf`/`.ttc`/`.woff`/`.woff2` font faces with O(1) ASCII cmap/advance/kern tables |
 | `Font.glyph_id`, `advance_width`, `left_side_bearing`, `kerning` | Direct cmap, hmtx, and GPOS/kern queries |
-| `Metrics`, `ShapedGlyph`, `RasterGlyph`, `FamilyStyle`, `ShapeRequest` | Core metrics, shaping, rasterization, and batch request types |
-| `FaceSet` (`new`, `set_face`, `set_face_owned`, `alias_slot`, `register_family`, `resolve_family_slot`, `metrics`, `char_advance`, `shape`, `measure_width`, `caret_offsets`) | Multi-slot font registry, CSS `font-family` resolution, metrics, and shaping |
-| `GlyphCache` (`new`, `sync_face_set`, `raster_key`, `get_raster_view`, `shaped_bucket_key`, `has_shaped`, `has_shaped_bytes`, `prewarm_shaped`, `shape_cached`, `shape_cached_into`, `rasterize`) | Bounded raster glyph & shaped-run caches with single-open batch pre-warming |
-| `default_sans_paths`, `default_bold_paths`, `default_mono_paths`, `default_mono_bold_paths` | Cross-platform system font candidate paths |
+| `Metrics`, `ShapedGlyph`, `RasterGlyph`, `FamilyStyle`, `ShapeRequest` | Core metrics, shaping, rasterization, bold/italic/monospace style, and batch request types |
+| `FaceSet` (`new`, `set_face`, `set_face_owned`, `alias_slot`, `register_family`, `register_family_style`, `resolve_family_slot`, `metrics`, `char_advance`, `shape`, `measure_width`, `caret_offsets`) | Multi-slot font registry, CSS `font-family` resolution with bold/italic fallback, metrics, and shaping |
+| `GlyphCache` (`new`, `sync_face_set`, `raster_key`, `get_raster_view`, `raster_count`, `shaped_bucket_key`, `has_shaped`, `has_shaped_bytes`, `get_shaped_bytes_view`, `prewarm_shaped`, `shape_cached`, `shape_cached_into`, `shape_cached_bytes_into`, `rasterize`) | O(1) open-addressed raster & shaped-run caches with zero-alloc byte-slice lookups and reusable raster scratch buffers |
+| `default_sans_paths`, `default_bold_paths`, `default_italic_paths`, `default_mono_paths`, `default_mono_bold_paths`, `default_mono_italic_paths` | Cross-platform system font candidate paths |
 
 ## Development
 
