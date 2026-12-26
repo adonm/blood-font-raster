@@ -4,8 +4,8 @@ Lock {
       name: "brotli"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.22"
-      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      ref: "refs/tags/v0.0.24"
+      commit: "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
       hash: "blake3:34e30df77accd39de278609f30181eeae12ff323e1950d86f8089570b24ef1a6"
       path: "pkg/brotli"
     }
@@ -30,9 +30,9 @@ Lock {
       name: "woff"
       url: "https://github.com/adonm/blood-woff.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.1.1"
-      commit: "8804da8ac4093503d212a10dbe6d3867795e429d"
-      hash: "blake3:cabab00f29c6bc41c5f9ea0ca47eac17cad9be2407030da7bbd9d389b5806e26"
+      ref: "refs/tags/v0.1.2"
+      commit: "0f4c93d0d274ec03a1943d55e62f4fc19e95e441"
+      hash: "blake3:b7331e288b8aad81af96e64081dbb186148cc8b1e29d317a958b85e27e2813b9"
       deps: ["brotli"]
     }
   ]
