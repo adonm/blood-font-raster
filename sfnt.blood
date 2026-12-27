@@ -157,11 +157,6 @@ priv fn read_u32_be(data: [u8], off: u64, ctx: str) -> u32 fails { Error } {
         | data[off + 3].to_u32()
 }
 
-priv fn try_u8(data: [u8], off: u64) -> Option<u8> {
-    if !has_bytes(data, off, 1) { return .None }
-    .Some(data[off])
-}
-
 priv fn try_u16_be(data: [u8], off: u64) -> Option<u16> {
     if !has_bytes(data, off, 2) { return .None }
     .Some((data[off].to_u16() << 8u16) | data[off + 1].to_u16())
