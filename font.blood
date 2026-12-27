@@ -130,9 +130,7 @@ pub fn decode_woff2(bytes: [u8]) -> Vec<u8> fails { Error } {
     }
 }
 
-/// Decode a WOFF 1.0 web font container into a caller-owned `out` buffer, reusing its capacity.
-pub fn decode_woff1_into(bytes: [u8], mut out: Vec<u8>) fails { Error } {
-    let decoded = decode_woff1(bytes)?
+priv fn copy_decoded_into(move decoded: Vec<u8>, mut out: Vec<u8>) {
     let n = decoded.len()
     out.clear()
     if n > 0 {
@@ -141,15 +139,16 @@ pub fn decode_woff1_into(bytes: [u8], mut out: Vec<u8>) fails { Error } {
     }
 }
 
+/// Decode a WOFF 1.0 web font container into a caller-owned `out` buffer, reusing its capacity.
+pub fn decode_woff1_into(bytes: [u8], mut out: Vec<u8>) fails { Error } {
+    let decoded = decode_woff1(bytes)?
+    copy_decoded_into(move decoded, mut out)
+}
+
 /// Decode a WOFF 2.0 web font container into a caller-owned `out` buffer, reusing its capacity.
 pub fn decode_woff2_into(bytes: [u8], mut out: Vec<u8>) fails { Error } {
     let decoded = decode_woff2(bytes)?
-    let n = decoded.len()
-    out.clear()
-    if n > 0 {
-        out.resize_u8(n, 0u8)
-        let _ = std.slice.copy_bytes(mut out.slice_mut(0, n), decoded.view_of())
-    }
+    copy_decoded_into(move decoded, mut out)
 }
 
 /// Decode WOFF 1.0 or WOFF 2.0 bytes into `out` (or copy raw SFNT bytes), reusing `out`'s capacity.
@@ -194,16 +193,23 @@ priv fn finalize_parsed_font(move font: Font, move sfnt: Vec<u8>, face_index: u3
     font
 }
 
-pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
+priv fn parse_woff_font(bytes: [u8], face_index: u32) -> Option<Font> fails { Error } {
     if is_woff2(bytes) {
         let sfnt = decode_woff2(bytes)?
         let font = parse_sfnt(sfnt, face_index)?
-        return finalize_parsed_font(move font, move sfnt, face_index)
+        return .Some(finalize_parsed_font(move font, move sfnt, face_index))
     }
     if is_woff1(bytes) {
         let sfnt = decode_woff1(bytes)?
         let font = parse_sfnt(sfnt, face_index)?
-        return finalize_parsed_font(move font, move sfnt, face_index)
+        return .Some(finalize_parsed_font(move font, move sfnt, face_index))
+    }
+    .None
+}
+
+pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
+    if parse_woff_font(bytes, face_index)? is .Some(font) {
+        return font
     }
     let font = parse_sfnt(bytes, face_index)?
     let copy_buf = std.bytes.Bytes.with_capacity(bytes.len())
@@ -214,15 +220,8 @@ pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
 
 /// Parse a TrueType/OpenType/WOFF font taking ownership of `bytes` to avoid copying raw SFNT data.
 pub fn Font.parse_owned(move bytes: Vec<u8>, face_index: u32) -> Font fails { Error } {
-    if is_woff2(bytes) {
-        let sfnt = decode_woff2(bytes)?
-        let font = parse_sfnt(sfnt, face_index)?
-        return finalize_parsed_font(move font, move sfnt, face_index)
-    }
-    if is_woff1(bytes) {
-        let sfnt = decode_woff1(bytes)?
-        let font = parse_sfnt(sfnt, face_index)?
-        return finalize_parsed_font(move font, move sfnt, face_index)
+    if parse_woff_font(bytes, face_index)? is .Some(font) {
+        return font
     }
     let font = parse_sfnt(bytes, face_index)?
     finalize_parsed_font(move font, move bytes, face_index)
@@ -236,6 +235,17 @@ pub fn Font.glyph_id(f: Font, cp: u32) -> u16 {
 /// Horizontal advance width in font design units for `gid`.
 pub fn Font.advance_width(f: Font, gid: u16) -> u16 {
     font_advance_width(f, gid)
+}
+
+/// Precomputed printable-ASCII advance table in pixels for the face's primary font (`0` for unmapped).
+pub fn Font.ascii_advance_table_px(f: Font, size_px: f32) -> [f32; 128] {
+    font_ascii_advance_table_px(f, size_px)
+}
+
+/// Fast single-face text width in pixels (pure-ASCII zero-alloc; falls back to cmap+hmtx+kerning/ligatures).
+/// For multi-face fallback or full OpenType shaping use `FaceSet.measure_text_px` or `GlyphCache.measure_text_px`.
+pub fn Font.measure_text_px(f: Font, text: str, size_px: f32) -> f32 {
+    font_measure_text_px(f, text, size_px)
 }
 
 /// Left side bearing in font design units for `gid`.
@@ -522,6 +532,22 @@ pub fn FaceSet.measure_width(fs: FaceSet, slot: u8, text: str, size_pt: f32) -> 
     font_set_measure_width(fs, slot, text, size_pt)
 }
 
+/// Fast, allocation-light text width in pixels: pure-ASCII runs use precomputed advances/kerning
+/// without opening `shape.Face`; other runs fall back to exact shaping.
+pub fn FaceSet.measure_text_px(fs: FaceSet, slot: u8, text: str, size_px: f32) -> f32 {
+    font_set_measure_text_px(fs, slot, text, size_px)
+}
+
+/// Byte-slice variant of `measure_text_px` (zero `str` allocation on the ASCII fast path).
+pub fn FaceSet.measure_text_px_bytes(fs: FaceSet, slot: u8, text: [u8], size_px: f32) -> f32 {
+    font_set_measure_text_px_bytes(fs, slot, text, size_px)
+}
+
+/// Precomputed ASCII advance table in pixels resolved through `slot` (including fallback faces).
+pub fn FaceSet.ascii_advance_table_px(fs: FaceSet, slot: u8, size_px: f32) -> [f32; 128] {
+    font_set_ascii_advance_table_px(fs, slot, size_px)
+}
+
 pub fn FaceSet.caret_offsets(fs: FaceSet, slot: u8, text: str, size_pt: f32, byte_offsets: [u64]) -> Vec<f32> {
     font_set_caret_offsets(fs, slot, text, size_pt, byte_offsets)
 }
@@ -556,14 +582,24 @@ pub fn GlyphCache.sync_face_set(mut cache: GlyphCache, fs: FaceSet) {
     glyph_cache_sync_generation(mut cache, fs)
 }
 
-/// Compute the raster glyph cache key for `(slot, gid, codepoint, size_px)`.
+/// Compute the raster glyph cache key for `(slot, gid, codepoint, size_px)` at integer x phase.
 pub fn GlyphCache.raster_key(slot: u8, gid: u16, codepoint: u32, size_px: f32) -> u64 {
-    make_cache_key(slot, gid, codepoint, size_px)
+    make_cache_key(slot, gid, codepoint, size_px, 0u8)
+}
+
+/// Compute the raster glyph cache key including quarter-pixel subpixel x phase (`0..3`).
+pub fn GlyphCache.raster_key_subpx(slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> u64 {
+    make_cache_key(slot, gid, codepoint, size_px, subpx_x)
 }
 
 /// Look up an already-rasterized glyph bitmap by cache key without cloning its alpha buffer.
-pub fn GlyphCache.get_raster_view(cache: GlyphCache, key: u64) -> Option<view RasterGlyph> {
-    raster_table_get_view(cache.entries, key)
+/// Refreshes the entry's clock-sweep reference bit so hot glyphs stay resident.
+pub fn GlyphCache.get_raster_view(mut cache: GlyphCache, key: u64) -> Option<view RasterGlyph> {
+    if raster_table_find(cache.entries, key) is .Some(idx) {
+        raster_table_touch(mut cache.entries, idx)
+        return raster_table_get_view_at(cache.entries, idx)
+    }
+    .None
 }
 
 /// Number of currently cached rasterized glyphs.
@@ -585,6 +621,26 @@ pub fn GlyphCache.has_shaped(cache: GlyphCache, bucket: u64, text: str) -> bool 
 /// Return `true` when `(bucket, utf8_bytes)` is already present in the shaped-run cache without allocating a `str`.
 pub fn GlyphCache.has_shaped_bytes(cache: GlyphCache, bucket: u64, text: [u8]) -> bool {
     shaped_table_contains_bytes(cache.shaped_runs, bucket, text)
+}
+
+/// Sum advances of an already-cached shaped run from UTF-8 bytes (`None` on cache miss, zero allocations).
+pub fn GlyphCache.measure_cached_advance(
+    cache: GlyphCache,
+    bucket: u64,
+    text: [u8],
+) -> Option<f32> {
+    glyph_cache_measure_cached_advance(cache, bucket, text)
+}
+
+/// Measure `text` width in pixels through the shaped-run cache with zero allocations on hits.
+pub fn GlyphCache.measure_text_px(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    text: str,
+    size_px: f32,
+) -> f32 {
+    glyph_cache_measure_text_px(mut cache, fs, slot, text, size_px)
 }
 
 /// Borrow an already-cached shaped run directly from UTF-8 bytes without allocating a `str` or cloning glyphs.
@@ -651,7 +707,45 @@ pub fn GlyphCache.rasterize(
     codepoint: u32,
     size_px: f32,
 ) -> RasterGlyph {
-    glyph_cache_rasterize(mut cache, fs, slot, gid, codepoint, size_px)
+    glyph_cache_rasterize(mut cache, fs, slot, gid, codepoint, size_px, 0u8)
+}
+
+/// Rasterize with quarter-pixel horizontal subpixel phase (`0..3`) into an owned bitmap.
+pub fn GlyphCache.rasterize_subpx(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    gid: u16,
+    codepoint: u32,
+    size_px: f32,
+    subpx_x: u8,
+) -> RasterGlyph {
+    glyph_cache_rasterize(mut cache, fs, slot, gid, codepoint, size_px, subpx_x)
+}
+
+/// Rasterize (or hit) and borrow the cached bitmap in place with zero heap allocation on a hit.
+pub fn GlyphCache.rasterize_view(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    gid: u16,
+    codepoint: u32,
+    size_px: f32,
+) -> Option<view RasterGlyph> {
+    glyph_cache_rasterize_view(mut cache, fs, slot, gid, codepoint, size_px, 0u8)
+}
+
+/// Rasterize (or hit) with quarter-pixel horizontal phase and borrow the cached bitmap in place.
+pub fn GlyphCache.rasterize_view_subpx(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    gid: u16,
+    codepoint: u32,
+    size_px: f32,
+    subpx_x: u8,
+) -> Option<view RasterGlyph> {
+    glyph_cache_rasterize_view(mut cache, fs, slot, gid, codepoint, size_px, subpx_x)
 }
 
 /// Ordered candidate paths for system sans-serif Regular TrueType fonts (Linux, macOS, Windows).

@@ -941,14 +941,14 @@ test "synthetic GSUB Extension LookupType 7 resolves 3-glyph ffi before 2-glyph 
 test "GlyphCache respects bounded 4096-entry cap and distinguishes slots and sizes" {
     let fs = FaceSet.new()
     let cache = GlyphCache.new()
-    // Insert > 4096 distinct empty-space keys across slots & sizes (fast O(1)) to exercise eviction
+    // Insert > 4096 distinct empty-space keys across slots & sizes (fast O(1)) to exercise clock eviction
     for i in 0..4105 {
         let slot = (i / 1000).to_u8()
         let sz = 1.0 + (i % 1000).to_f32() * 0.25
         let _ = cache.rasterize(fs, slot, 0u16, 32u32, sz)
     }
     assert cache.misses == 4105
-    assert cache.raster_count() < 4096
+    assert cache.raster_count() == 4096u64
     // Re-querying the most recent entry hits cache cleanly
     let _ = cache.rasterize(fs, 4u8, 0u16, 32u32, 1.0 + 104.0 * 0.25)
     assert cache.hits == 1
@@ -3256,4 +3256,320 @@ test "FaceSet bold, italic, bold-italic, and monospace slot fallback plus WOFF m
     assert f_from_reused.units_per_em == 1000u16
     decode_woff_into(ttf_raw.view_of(), mut reusable)?
     assert reusable == ttf_raw
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_rasterize_view_hit(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    gid: u16,
+    cp: u32,
+    size_px: f32,
+) -> u64 {
+    let total = 0u64
+    for _ in 0..32 {
+        if cache.rasterize_view(fs, 0u8, gid, cp, size_px) is .Some(v) {
+            total += v.width.to_u64() + v.alpha.len()
+        }
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_get_raster_view_lookup(mut cache: GlyphCache, key: u64) -> u64 {
+    let total = 0u64
+    for _ in 0..32 {
+        if cache.get_raster_view(key) is .Some(v) {
+            total += v.width.to_u64() + v.alpha.len()
+        }
+    }
+    total
+}
+
+test "GlyphCache clock-sweep LRU preserves hot glyphs across >4096 insertions" {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+
+    let hot_a = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    let hot_v = cache.rasterize(fs, 0u8, 2u16, 'V', 20.0)
+    assert hot_a.width > 0u32 && hot_v.width > 0u32
+    let key_a = GlyphCache.raster_key(0u8, 1u16, 'A', 20.0)
+    let key_v = GlyphCache.raster_key(0u8, 2u16, 'V', 20.0)
+
+    // Storm 5,200 distinct glyph entries; keep touching the hot UI glyphs as a real renderer would.
+    for i in 0u64..5200u64 {
+        let cp = (0x1000u64 + i).to_u32()
+        let _ = cache.rasterize(fs, 0u8, 0u16, cp, 16.0)
+        if (i & 7u64) == 0u64 {
+            let _ = cache.rasterize_view(fs, 0u8, 1u16, 'A', 20.0)
+            let _ = cache.rasterize_view(fs, 0u8, 2u16, 'V', 20.0)
+        }
+        assert cache.raster_count() <= 4096u64
+    }
+    // Cache stays full (evicting one per insertion) instead of wholesale clearing.
+    assert cache.raster_count() == 4096u64
+    assert cache.get_raster_view(key_a) is .Some(va) && va.width == hot_a.width && va.alpha == hot_a.alpha
+    assert cache.get_raster_view(key_v) is .Some(vv) && vv.width == hot_v.width && vv.alpha == hot_v.alpha
+    let again = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    assert again == hot_a
+    assert cache.hits >= 1300u64
+}
+
+test "GlyphCache view lookups are zero-copy and zero heap allocation on hits" {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+
+    let warm = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    assert warm.width == 10u32 && warm.alpha.len() == 140u64
+    let key = GlyphCache.raster_key(0u8, 1u16, 'A', 20.0)
+    let hits_before = cache.hits
+    let sum = budget_rasterize_view_hit(mut cache, fs, 1u16, 'A', 20.0)
+    assert sum == 32u64 * (10u64 + 140u64)
+    assert cache.hits == hits_before + 32u64
+    let sum2 = budget_get_raster_view_lookup(mut cache, key)
+    assert sum2 == 32u64 * (10u64 + 140u64)
+    // rasterize_view returned a borrowed view of the same cached allocation, no clone.
+    assert cache.rasterize_view(fs, 0u8, 1u16, 'A', 20.0) is .Some(v) && v.alpha == warm.alpha
+}
+
+test "GlyphCache subpixel x-phase variants shift AA coverage and cache separately" {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+
+    let p0 = cache.rasterize_subpx(fs, 0u8, 1u16, 'A', 20.0, 0u8)
+    let p1 = cache.rasterize_subpx(fs, 0u8, 1u16, 'A', 20.0, 1u8)
+    let p2 = cache.rasterize_subpx(fs, 0u8, 1u16, 'A', 20.0, 2u8)
+    let p3 = cache.rasterize_subpx(fs, 0u8, 1u16, 'A', 20.0, 3u8)
+
+    // Synthetic rect [100..600] at 20px => [2..12]: integer phase solid 10px, fractional phases bleed into 11px.
+    assert p0.width == 10u32 && p0.bearing_x == 2
+    assert p0.alpha.len() == 140u64
+    for a in p0.alpha.view_of() { assert a == 255u8 }
+    assert p1.width == 11u32 && p1.bearing_x == 2
+    assert p2.width == 11u32 && p2.bearing_x == 2
+    assert p3.width == 11u32 && p3.bearing_x == 2
+    // Same height=14, row width 11: left partial col vs right partial col
+    let h = 14u64
+    let p1_left = p1.alpha[0]
+    let p1_right = p1.alpha[10]
+    let p3_left = p3.alpha[0]
+    let p3_right = p3.alpha[10]
+    // phase 1/4 shifts right: left col mostly covered, right col lightly covered; phase 3/4 is mirrored.
+    assert p1_left > p1_right && p3_left < p3_right
+    assert p1_left > p3_left && p1_right < p3_right
+    assert p1_left > 140u8 && p1_left < 255u8
+    assert p1_right > 0u8 && p1_right < 120u8
+    assert p2.alpha[0] == p2.alpha[10]
+    // Interior rows of partial columns stay consistent (rectangle has no curvature)
+    assert p1.alpha[h * 0u64] == p1_left && p1.alpha[h * 0u64 + 10u64] == p1_right
+    // Distinct keys + 4 cache entries; fourth-phase hit increments hits.
+    let k1 = GlyphCache.raster_key_subpx(0u8, 1u16, 'A', 20.0, 1u8)
+    assert k1 != GlyphCache.raster_key(0u8, 1u16, 'A', 20.0)
+    assert cache.raster_count() == 4u64
+    let hits_before = cache.hits
+    let p1_again = cache.rasterize_subpx(fs, 0u8, 1u16, 'A', 20.0, 1u8)
+    assert p1_again == p1
+    assert cache.hits == hits_before + 1u64
+    assert cache.get_raster_view(k1) is .Some(v) && v.alpha == p1.alpha
+
+    // Built-in ASCII fallback also honors quarter-pixel phase.
+    let empty_fs = FaceSet.new()
+    let fallback_cache = GlyphCache.new()
+    let b0 = fallback_cache.rasterize_subpx(empty_fs, 0u8, 0u16, 'A', 24.0, 0u8)
+    let b3 = fallback_cache.rasterize_subpx(empty_fs, 0u8, 0u16, 'A', 24.0, 3u8)
+    assert b0.alpha != b3.alpha
+    assert b0.width > 0u32 && b3.width > 0u32
+    assert fallback_cache.raster_count() == 2u64
+}
+
+test "Font and FaceSet advance tables plus measure_text_px match shaped rendered widths" {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+
+    let f2 = Font.parse(build_synthetic_ttf(1000u16, false), 0u32)?
+    let font_tbl = f2.ascii_advance_table_px(20.0)
+    assert std.f32.abs(font_tbl[65u64] - 14.0) < 0.001
+    assert std.f32.abs(font_tbl[86u64] - 13.6) < 0.001
+    assert std.f32.abs(font_tbl[102u64] - 8.0) < 0.001
+    assert font_tbl[90u64] == 0.0
+
+    let tbl_fs = fs.ascii_advance_table_px(0u8, 20.0)
+    assert std.f32.abs(tbl_fs[65u64] - 14.0) < 0.001
+    assert std.f32.abs(tbl_fs[86u64] - 13.6) < 0.001
+    assert std.f32.abs(f2.measure_text_px("AV", 20.0) - 25.2) < 0.01
+    assert std.f32.abs(f2.measure_text_px("AVAVAVAVAV", 20.0) - 5.0 * 25.2) < 0.01
+    for cp in 32u32..127u32 {
+        let fast = fs.char_advance(0u8, cp, 20.0)
+        assert std.f32.abs(tbl_fs[cp.to_u64()] - fast) < 0.001
+    }
+
+    let samples: [str; 6] = ["AV", "AVA", "fi", "fif", "A V", "é"]
+    for text in samples {
+        let shaped = fs.shape(0u8, text, 20.0)
+        let shaped_w: f32 = 0.0
+        for g in shaped { shaped_w += g.x_advance }
+        let measured = fs.measure_text_px(0u8, text, 20.0)
+        let bytes: [u8] = text
+        let measured_b = fs.measure_text_px_bytes(0u8, bytes, 20.0)
+        let legacy = fs.measure_width(0u8, text, 20.0)
+        assert std.f32.abs(measured - shaped_w) < 0.5
+        assert std.f32.abs(measured - legacy) < 0.01
+        assert std.f32.abs(measured_b - measured) < 0.01
+    }
+
+    // Rendered rect width check: 'A' ink spans x=2..12 (10px) within 14px advance.
+    let ra = fs.measure_text_px(0u8, "A", 20.0)
+    let raster_cache = GlyphCache.new()
+    let glyph_a = raster_cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    assert glyph_a.width == 10u32 && glyph_a.bearing_x == 2
+    assert (glyph_a.bearing_x + glyph_a.width.to_i32()).to_f32() <= ra
+
+    // Cached shaped-run advance lookup: hit path is allocation-free and matches shaping.
+    let cache = GlyphCache.new()
+    let run_key = GlyphCache.shaped_bucket_key(fs, 0u8, 20.0)
+    let run_bytes: [u8] = "AV"
+    assert cache.measure_cached_advance(run_key, run_bytes).is_none()
+    let w1 = cache.measure_text_px(fs, 0u8, "AV", 20.0)
+    assert cache.shape_misses == 1 && cache.shape_hits == 0
+    let cached = cache.measure_cached_advance(run_key, run_bytes)
+    assert cached is .Some(v) && std.f32.abs(v - w1) < 0.001
+    let w2 = cache.measure_text_px(fs, 0u8, "AV", 20.0)
+    assert std.f32.abs(w2 - w1) < 0.001
+    assert cache.shape_hits == 1 && cache.shape_misses == 1
+}
+
+// ── Public Microbenchmarks (`blood bench`) ───────────────────────────────────
+
+pub fn bench_rasterize_hit_owned(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+    let _ = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    let acc: u64 = 0u64
+    while b.step() {
+        let g = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+        acc += g.width.to_u64() + g.alpha.len()
+    }
+    acc
+}
+
+pub fn bench_rasterize_view_hit(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+    let _ = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    let acc: u64 = 0u64
+    while b.step() {
+        if cache.rasterize_view(fs, 0u8, 1u16, 'A', 20.0) is .Some(g) {
+            acc += g.width.to_u64() + g.alpha.len()
+        }
+    }
+    acc
+}
+
+pub fn bench_get_raster_view_hit(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+    let _ = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    let key = GlyphCache.raster_key(0u8, 1u16, 'A', 20.0)
+    let acc: u64 = 0u64
+    while b.step() {
+        if cache.get_raster_view(key) is .Some(g) {
+            acc += g.width.to_u64() + g.alpha.len()
+        }
+    }
+    acc
+}
+
+pub fn bench_measure_width_ascii(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += fs.measure_width(0u8, "AVAVAVAVAV", 20.0).to_u64()
+    }
+    acc
+}
+
+pub fn bench_measure_text_px_ascii(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let acc: u64 = 0u64
+    while b.step() {
+        acc += fs.measure_text_px(0u8, "AVAVAVAVAV", 20.0).to_u64()
+    }
+    acc
+}
+
+pub fn bench_measure_cached_advance(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+    let text = "AVAVAVAVAV"
+    let _ = cache.measure_text_px(fs, 0u8, text, 20.0)
+    let bucket = GlyphCache.shaped_bucket_key(fs, 0u8, 20.0)
+    let bytes: [u8] = text
+    let acc: u64 = 0u64
+    while b.step() {
+        if cache.measure_cached_advance(bucket, bytes) is .Some(w) {
+            acc += w.to_u64()
+        }
+    }
+    acc
+}
+
+
+pub fn bench_lru_hot_cycle(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+    let _ = cache.rasterize(fs, 0u8, 1u16, 'A', 20.0)
+    // Fill to cap with cheap cold empty-notdef entries so every timed insert evicts.
+    for i in 0u64..4096u64 {
+        let cp = (0x2000u64 + i).to_u32()
+        let _ = cache.rasterize(fs, 0u8, 0u16, cp, 16.0)
+    }
+    let n: u64 = 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        n += 1u64
+        for k in 0u64..4u64 {
+            let cp = (0x2000u64 + ((n * 4u64 + k) & 0x3FFFu64)).to_u32()
+            let _ = cache.rasterize(fs, 0u8, 0u16, cp, 16.0)
+        }
+        if cache.rasterize_view(fs, 0u8, 1u16, 'A', 20.0) is .Some(v) {
+            acc += v.width.to_u64()
+        }
+    }
+    acc
+}
+
+pub fn bench_rasterize_view_subpx_hit(mut b: std.perf.Bencher) -> u64 {
+    let f = Font.parse(build_synthetic_ttf(1000u16, false), 0u32) ?? Font {}
+    let fs = FaceSet.new()
+    fs.set_face_owned(0u8, move f)
+    let cache = GlyphCache.new()
+    let _ = cache.rasterize_subpx(fs, 0u8, 1u16, 'A', 20.0, 2u8)
+    let acc: u64 = 0u64
+    while b.step() {
+        if cache.rasterize_view_subpx(fs, 0u8, 1u16, 'A', 20.0, 2u8) is .Some(g) {
+            acc += g.width.to_u64() + g.alpha.len()
+        }
+    }
+    acc
 }

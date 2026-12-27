@@ -48,8 +48,10 @@ priv struct RasterScratch {
 priv struct RasterTable {
     keys: Vec<u64> = []
     vals: Vec<RasterGlyph> = []
+    refs: Vec<u8> = []
     mask: u64 = 0
     count: u64 = 0
+    hand: u64 = 0
 }
 
 @overflow(wrap)
@@ -65,7 +67,13 @@ priv fn raster_table_clear(mut t: RasterTable) {
             k = 0u64
         }
     }
+    if !t.refs.is_empty() {
+        for r in mut t.refs {
+            r = 0u8
+        }
+    }
     t.count = 0
+    t.hand = 0
 }
 
 priv fn raster_table_init(mut t: RasterTable, cap: u64) {
@@ -74,8 +82,10 @@ priv fn raster_table_init(mut t: RasterTable, cap: u64) {
     for _ in 0..cap {
         t.vals.push(RasterGlyph {})
     }
+    t.refs = Vec.filled(cap, 0u8)
     t.mask = cap - 1
     t.count = 0
+    t.hand = 0
 }
 
 priv fn raster_table_grow(mut t: RasterTable) {
@@ -93,8 +103,10 @@ priv fn raster_table_grow(mut t: RasterTable) {
         new_vals.push(RasterGlyph {})
     }
     let old_vals = std.mem.replace(mut t.vals, move new_vals)
+    let old_refs = std.mem.replace(mut t.refs, Vec.filled(new_cap, 0u8))
     let mask = new_cap - 1
     t.mask = mask
+    t.hand = 0
     for i in 0..old_cap {
         let k = old_keys[i]
         if k == 0u64 { continue }
@@ -103,6 +115,7 @@ priv fn raster_table_grow(mut t: RasterTable) {
             idx = (idx + 1) & mask
         }
         t.keys[idx] = k
+        t.refs[idx] = old_refs[i]
         let v = std.mem.replace(mut old_vals[i], RasterGlyph {})
         t.vals[idx] = move v
     }
@@ -110,19 +123,78 @@ priv fn raster_table_grow(mut t: RasterTable) {
 
 @overflow(wrap)
 @inline(always)
-priv fn raster_table_get_view(t: RasterTable, key: u64) -> Option<view RasterGlyph> {
+priv fn raster_table_find(t: RasterTable, key: u64) -> Option<u64> {
     if t.count == 0 || key == 0u64 { return .None }
     let mask = t.mask
     let idx = hash_raster_key(key) & mask
     loop {
         let k = t.keys[idx]
         if k == key {
-            return t.vals.get_view(idx)
+            return .Some(idx)
         }
         if k == 0u64 {
             return .None
         }
         idx = (idx + 1) & mask
+    }
+}
+
+priv fn raster_table_get_view_at(t: RasterTable, idx: u64) -> Option<view RasterGlyph> {
+    t.vals.get_view(idx)
+}
+
+priv fn raster_table_touch(mut t: RasterTable, idx: u64) {
+    if idx < t.refs.len() {
+        t.refs[idx] = 1u8
+    }
+}
+
+priv fn raster_table_delete_at(mut t: RasterTable, hole_idx: u64) {
+    let mask = t.mask
+    let hole = hole_idx
+    let next = (hole + 1) & mask
+    loop {
+        let k = t.keys[next]
+        if k == 0u64 {
+            t.keys[hole] = 0u64
+            t.refs[hole] = 0u8
+            let _ = std.mem.replace(mut t.vals[hole], RasterGlyph {})
+            return
+        }
+        let ideal = hash_raster_key(k) & mask
+        // Backward-shift deletion preserves linear-probe cluster invariants without tombstones.
+        let dist_hole = (hole + mask + 1 - ideal) & mask
+        let dist_next = (next + mask + 1 - ideal) & mask
+        if dist_hole < dist_next {
+            t.keys[hole] = k
+            t.refs[hole] = t.refs[next]
+            t.keys[next] = 0u64
+            t.refs[next] = 0u8
+            let v = std.mem.replace(mut t.vals[next], RasterGlyph {})
+            t.vals[hole] = move v
+            hole = next
+        }
+        next = (next + 1) & mask
+    }
+}
+
+priv fn raster_table_evict_clock(mut t: RasterTable) {
+    if t.count == 0 || t.keys.is_empty() { return }
+    let mask = t.mask
+    let limit = t.keys.len() * 2
+    let scanned: u64 = 0
+    while scanned < limit {
+        let idx = t.hand & mask
+        t.hand = (idx + 1) & mask
+        scanned += 1
+        if t.keys[idx] == 0u64 { continue }
+        if t.refs[idx] != 0u8 {
+            t.refs[idx] = 0u8
+            continue
+        }
+        raster_table_delete_at(mut t, idx)
+        t.count -= 1
+        return
     }
 }
 
@@ -140,11 +212,13 @@ priv fn raster_table_insert(mut t: RasterTable, key: u64, move val: RasterGlyph)
         if k == 0u64 {
             t.keys[idx] = key
             t.vals[idx] = move val
+            t.refs[idx] = 1u8
             t.count += 1
             return
         }
         if k == key {
             t.vals[idx] = move val
+            t.refs[idx] = 1u8
             return
         }
         idx = (idx + 1) & mask
@@ -154,16 +228,47 @@ priv fn raster_table_insert(mut t: RasterTable, key: u64, move val: RasterGlyph)
 // ── Bounded Glyph Cache ──────────────────────────────────────────────────────
 
 @inline(always)
-priv fn make_cache_key(slot: u8, gid: u16, codepoint: u32, size_px: f32) -> u64 {
+priv fn make_cache_key(slot: u8, gid: u16, codepoint: u32, size_px: f32, subpx_x: u8) -> u64 {
     let clamped = if size_px < 1.0 { 1.0 } else if size_px > 1024.0 { 1024.0 } else { size_px }
     let size_q4 = (clamped * 4.0 + 0.5).to_u64() & 0xFFFF
     let slot_bits = slot.to_u64() & 0xFF
+    let subpx_bits = (subpx_x & 3u8).to_u64() << 36u64
     let glyph_bits = if gid != 0u16 {
         gid.to_u64()
     } else {
         (1 << 39) | (codepoint.to_u64() & 0x1F_FFFF)
     }
-    (slot_bits << 56) | (size_q4 << 40) | glyph_bits
+    (slot_bits << 56) | (size_q4 << 40) | subpx_bits | glyph_bits
+}
+
+priv fn glyph_cache_ensure_index(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    gid: u16,
+    codepoint: u32,
+    size_px: f32,
+    subpx_x: u8,
+) -> Option<u64> {
+    if !std.f32.is_finite(size_px) || size_px <= 0.0 {
+        return .None
+    }
+    glyph_cache_sync_generation(mut cache, fs)
+    let key = make_cache_key(slot, gid, codepoint, size_px, subpx_x)
+    if raster_table_find(cache.entries, key) is .Some(idx) {
+        cache.hits += 1
+        raster_table_touch(mut cache.entries, idx)
+        return .Some(idx)
+    }
+
+    cache.misses += 1
+    if cache.entries.count >= MAX_CACHE_ENTRIES {
+        raster_table_evict_clock(mut cache.entries)
+    }
+
+    let glyph = rasterize_glyph_with_scratch(fs, slot, gid, codepoint, size_px, subpx_x, mut cache.scratch)
+    raster_table_insert(mut cache.entries, key, move glyph)
+    raster_table_find(cache.entries, key)
 }
 
 priv fn glyph_cache_rasterize(
@@ -173,25 +278,29 @@ priv fn glyph_cache_rasterize(
     gid: u16,
     codepoint: u32,
     size_px: f32,
+    subpx_x: u8,
 ) -> RasterGlyph {
-    if !std.f32.is_finite(size_px) || size_px <= 0.0 {
-        return RasterGlyph {}
+    if glyph_cache_ensure_index(mut cache, fs, slot, gid, codepoint, size_px, subpx_x) is .Some(idx) {
+        if raster_table_get_view_at(cache.entries, idx) is .Some(hit) {
+            return hit.to_owned()
+        }
     }
-    glyph_cache_sync_generation(mut cache, fs)
-    let key = make_cache_key(slot, gid, codepoint, size_px)
-    if raster_table_get_view(cache.entries, key) is .Some(hit) {
-        cache.hits += 1
-        return hit.to_owned()
-    }
+    RasterGlyph {}
+}
 
-    cache.misses += 1
-    if cache.entries.count >= MAX_CACHE_ENTRIES {
-        raster_table_clear(mut cache.entries)
+priv fn glyph_cache_rasterize_view(
+    mut cache: GlyphCache,
+    fs: FaceSet,
+    slot: u8,
+    gid: u16,
+    codepoint: u32,
+    size_px: f32,
+    subpx_x: u8,
+) -> Option<view RasterGlyph> {
+    if glyph_cache_ensure_index(mut cache, fs, slot, gid, codepoint, size_px, subpx_x) is .Some(idx) {
+        return raster_table_get_view_at(cache.entries, idx)
     }
-
-    let glyph = rasterize_glyph_with_scratch(fs, slot, gid, codepoint, size_px, mut cache.scratch)
-    raster_table_insert(mut cache.entries, key, glyph.clone())
-    glyph
+    .None
 }
 
 // ── Outline-to-Edge Flattening (Quadratic Beziers + Implied Midpoints) ───────
@@ -263,6 +372,7 @@ priv fn flatten_outline_into(
     points: [OutlinePoint],
     contour_ends: [u32],
     scale: f32,
+    x_shift: f32,
     mut edges: Vec<LineEdge>,
 ) {
     edges.clear()
@@ -289,17 +399,17 @@ priv fn flatten_outline_into(
         let loop_to: u64 = end_idx
 
         if first.on_curve {
-            start_x = first.x * scale
+            start_x = first.x * scale + x_shift
             start_y = snap_baseline(-(first.y * scale))
             loop_from = start_idx + 1
             loop_to = end_idx
         } else if last.on_curve {
-            start_x = last.x * scale
+            start_x = last.x * scale + x_shift
             start_y = snap_baseline(-(last.y * scale))
             loop_from = start_idx
             loop_to = end_idx - 1
         } else {
-            start_x = ((last.x + first.x) * 0.5) * scale
+            start_x = ((last.x + first.x) * 0.5) * scale + x_shift
             start_y = snap_baseline(-(((last.y + first.y) * 0.5) * scale))
             loop_from = start_idx
             loop_to = end_idx
@@ -314,7 +424,7 @@ priv fn flatten_outline_into(
         if loop_from <= loop_to {
             for idx in loop_from..=loop_to {
                 let p = points[idx]
-                let px = p.x * scale
+                let px = p.x * scale + x_shift
                 let py = snap_baseline(-(p.y * scale))
                 if p.on_curve {
                     if has_ctrl {
@@ -538,12 +648,14 @@ priv fn rasterize_glyph_with_scratch(
     gid: u16,
     codepoint: u32,
     size_px: f32,
+    subpx_x: u8,
     mut scratch: RasterScratch,
 ) -> RasterGlyph {
     if !std.f32.is_finite(size_px) || size_px <= 0.0 {
         return RasterGlyph {}
     }
     let px = std.f32.clamp(size_px, 1.0, 1024.0)
+    let x_shift = (subpx_x & 3u8).to_f32() * 0.25
 
     // Fast path for whitespace control characters when unmapped
     if gid == 0u16 && (codepoint == 32u32 || codepoint == 9u32 || codepoint == 10u32 || codepoint == 13u32) {
@@ -552,7 +664,7 @@ priv fn rasterize_glyph_with_scratch(
 
     // Built-in ASCII fallback when no font is loaded or gid == 0 for printable ASCII
     if fs.loaded_count == 0u32 || (gid == 0u16 && codepoint >= 33u32 && codepoint <= 126u32) {
-        return rasterize_builtin_ascii(codepoint, px)
+        return rasterize_builtin_ascii(codepoint, px, subpx_x)
     }
 
     if font_set_resolve_slot(fs, slot) is .Some(resolved) {
@@ -568,6 +680,7 @@ priv fn rasterize_glyph_with_scratch(
                     scratch.points.view_of(),
                     scratch.contour_ends.view_of(),
                     scale,
+                    x_shift,
                     mut scratch.edges,
                 )
                 if !scratch.edges.is_empty() {
@@ -581,7 +694,7 @@ priv fn rasterize_glyph_with_scratch(
         }
     }
 
-    rasterize_builtin_ascii(codepoint, px)
+    rasterize_builtin_ascii(codepoint, px, subpx_x)
 }
 
 // ── Built-in 5x7 Scalable ASCII Fallback Bitmap Font (U+0021..U+007E) ────────
@@ -782,10 +895,11 @@ priv fn ascii_has_descender(cp: u32) -> bool {
     cp == 'g' || cp == 'j' || cp == 'p' || cp == 'q' || cp == 'y' || cp == ',' || cp == ';'
 }
 
-priv fn rasterize_builtin_ascii(codepoint: u32, size_px: f32) -> RasterGlyph {
+priv fn rasterize_builtin_ascii(codepoint: u32, size_px: f32, subpx_x: u8) -> RasterGlyph {
     if codepoint == 32u32 || codepoint == 9u32 || codepoint == 10u32 || codepoint == 13u32 {
         return RasterGlyph {}
     }
+    let x_shift = (subpx_x & 3u8).to_f32() * 0.25
 
     let h_i32 = std.num.clamp(std.f32.round(size_px * 0.72).to_i32(), 7, 128)
     let w_i32 = std.num.clamp(std.f32.round(h_i32.to_f32() * (5.0 / 7.0)).to_i32(), 5, 96)
@@ -810,19 +924,28 @@ priv fn rasterize_builtin_ascii(codepoint: u32, size_px: f32) -> RasterGlyph {
             }
             let fx0 = (px.to_f32() * 5.0) / w.to_f32()
             let fx1 = ((px + 1).to_f32() * 5.0) / w.to_f32()
-            let sx0 = std.num.min(4, std.f32.floor(fx0).to_u64())
-            let sx1 = std.num.min(4, std.f32.floor(std.f32.max(fx0, fx1 - 1.0e-5)).to_u64())
+            let total = (fx1 - fx0) * (fy1 - fy0)
+            // Shift the 5x7 source horizontally by quarter-pixel phase before box filtering.
+            let gx0 = ((px.to_f32() - x_shift) * 5.0) / w.to_f32()
+            let gx1 = (((px + 1).to_f32() - x_shift) * 5.0) / w.to_f32()
+            let sx_start = std.f32.max(gx0, 0.0)
+            let sx_end = std.f32.min(gx1, 5.0)
+            if sx_end <= sx_start {
+                alpha.push(0u8)
+                continue
+            }
+            let sx0 = std.num.min(4, std.f32.floor(sx_start).to_u64())
+            let sx1 = std.num.min(4, std.f32.floor(std.f32.max(sx_start, sx_end - 1.0e-5)).to_u64())
 
             // Exact box-filter area overlap against 5x7 source cells
             let covered: f32 = 0.0
-            let total = (fx1 - fx0) * (fy1 - fy0)
             for sy in sy0..=sy1 {
                 let row_bits = ASCII_5X7_BITMAPS[base + sy]
                 let oy = std.f32.min(fy1, (sy + 1).to_f32()) - std.f32.max(fy0, sy.to_f32())
                 for sx in sx0..=sx1 {
                     let bit = (row_bits >> (4 - sx).to_u8()) & 1u8
                     if bit != 0u8 {
-                        let ox = std.f32.min(fx1, (sx + 1).to_f32()) - std.f32.max(fx0, sx.to_f32())
+                        let ox = std.f32.min(sx_end, (sx + 1).to_f32()) - std.f32.max(sx_start, sx.to_f32())
                         covered += ox * oy
                     }
                 }

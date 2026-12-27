@@ -982,60 +982,113 @@ priv fn expand_coverage_glyphs(cov: CoverageTable, max_entries: u64) -> Vec<(u16
     out
 }
 
+// ── Shared OpenType Layout Header / Lookup Helpers ───────────────────────────
+
+@derive(Copy, Eq)
+priv struct LayoutHeader {
+    table_off: u64 = 0
+    table_end: u64 = 0
+    sl_rel: u64 = 0
+    fl_rel: u64 = 0
+    ll_abs: u64 = 0
+    lookup_count: u64 = 0
+}
+
+priv fn parse_layout_header(bytes: [u8], span: TableSpan) -> Option<LayoutHeader> {
+    if span.length < 10 { return .None }
+    let table_off = span.offset
+    let table_end = span.offset + span.length
+    let .Some(major) = try_u16_be(bytes, table_off) else { return .None }
+    if major != 1u16 { return .None }
+    let .Some(sl_rel) = try_u16_be(bytes, table_off + 4) else { return .None }
+    let .Some(fl_rel) = try_u16_be(bytes, table_off + 6) else { return .None }
+    let .Some(ll_rel) = try_u16_be(bytes, table_off + 8) else { return .None }
+    let ll_abs = table_off + ll_rel.to_u64()
+    if ll_abs + 2 > table_end { return .None }
+    let .Some(lookup_count_u16) = try_u16_be(bytes, ll_abs) else { return .None }
+    let lookup_count = lookup_count_u16.to_u64()
+    if ll_abs + 2 + lookup_count * 2 > table_end { return .None }
+    .Some(LayoutHeader {
+        table_off
+        table_end
+        sl_rel: sl_rel.to_u64()
+        fl_rel: fl_rel.to_u64()
+        ll_abs
+        lookup_count
+    })
+}
+
+priv fn layout_lookup_at(bytes: [u8], header: LayoutHeader, li: u16) -> Option<(u64, u16, u64)> {
+    if li.to_u64() >= header.lookup_count { return .None }
+    let .Some(lrel) = try_u16_be(bytes, header.ll_abs + 2 + li.to_u64() * 2) else { return .None }
+    let l_abs = header.ll_abs + lrel.to_u64()
+    if l_abs + 6 > header.table_end { return .None }
+    let .Some(ltype) = try_u16_be(bytes, l_abs) else { return .None }
+    let .Some(sc_u16) = try_u16_be(bytes, l_abs + 4) else { return .None }
+    let sc = sc_u16.to_u64()
+    if l_abs + 6 + sc * 2 > header.table_end { return .None }
+    .Some((l_abs, ltype, sc))
+}
+
+priv fn resolve_layout_subtable(
+    bytes: [u8],
+    l_abs: u64,
+    ltype: u16,
+    si: u64,
+    table_end: u64,
+    allow_ext7: bool,
+    allow_ext9: bool,
+) -> Option<(u64, u16)> {
+    let .Some(srel) = try_u16_be(bytes, l_abs + 6 + si * 2) else { return .None }
+    let sub_abs = l_abs + srel.to_u64()
+    let eff_type = ltype
+    let is_ext = (allow_ext7 && eff_type == 7u16) || (allow_ext9 && eff_type == 9u16)
+    if is_ext {
+        if sub_abs + 8 > table_end { return .None }
+        let .Some(efmt) = try_u16_be(bytes, sub_abs) else { return .None }
+        let .Some(etype) = try_u16_be(bytes, sub_abs + 2) else { return .None }
+        let .Some(eoff) = try_u32_be(bytes, sub_abs + 4) else { return .None }
+        if efmt != 1u16 { return .None }
+        eff_type = etype
+        sub_abs += eoff.to_u64()
+    }
+    .Some((sub_abs, eff_type))
+}
+
 // ── GPOS Parser (PairPos Format 1 & 2 + Extension LookupType 9) ──────────────
 
 priv fn parse_gpos(bytes: [u8], span: TableSpan, mut out_lookups: Vec<GposLookup>) {
-    if span.length < 10 { return }
-    let table_off = span.offset
-    let table_end = span.offset + span.length
-    let .Some(major) = try_u16_be(bytes, table_off) else { return }
-    if major != 1u16 { return }
-    let .Some(sl_rel) = try_u16_be(bytes, table_off + 4) else { return }
-    let .Some(fl_rel) = try_u16_be(bytes, table_off + 6) else { return }
-    let .Some(ll_rel) = try_u16_be(bytes, table_off + 8) else { return }
-
+    let .Some(header) = parse_layout_header(bytes, span) else { return }
     let lookup_indices = collect_feature_lookups(
         bytes,
-        table_off,
-        table_end,
-        sl_rel.to_u64(),
-        fl_rel.to_u64(),
+        header.table_off,
+        header.table_end,
+        header.sl_rel,
+        header.fl_rel,
         TAG_FEAT_KERN,
     )
     if lookup_indices.is_empty() { return }
 
-    let ll_abs = table_off + ll_rel.to_u64()
-    if ll_abs + 2 > table_end { return }
-    let .Some(lookup_count) = try_u16_be(bytes, ll_abs) else { return }
-    let lc = lookup_count.to_u64()
-    if ll_abs + 2 + lc * 2 > table_end { return }
-
     for li in lookup_indices {
-        if li.to_u64() >= lc { continue }
-        let .Some(lrel) = try_u16_be(bytes, ll_abs + 2 + li.to_u64() * 2) else { continue }
-        let l_abs = ll_abs + lrel.to_u64()
-        if l_abs + 6 > table_end { continue }
-        let .Some(ltype) = try_u16_be(bytes, l_abs) else { continue }
-        let .Some(sc_u16) = try_u16_be(bytes, l_abs + 4) else { continue }
-        let sc = sc_u16.to_u64()
-        if l_abs + 6 + sc * 2 > table_end { continue }
-
+        let .Some(lk) = layout_lookup_at(bytes, header, li) else { continue }
+        let l_abs = lk.0
+        let ltype = lk.1
+        let sc = lk.2
         let subtables: Vec<GposSubtable> = []
         for si in 0..sc {
-            let .Some(srel) = try_u16_be(bytes, l_abs + 6 + si * 2) else { continue }
-            let sub_abs = l_abs + srel.to_u64()
-            let eff_type = ltype
-            if eff_type == 9u16 {
-                if sub_abs + 8 > table_end { continue }
-                let .Some(efmt) = try_u16_be(bytes, sub_abs) else { continue }
-                let .Some(etype) = try_u16_be(bytes, sub_abs + 2) else { continue }
-                let .Some(eoff) = try_u32_be(bytes, sub_abs + 4) else { continue }
-                if efmt != 1u16 { continue }
-                eff_type = etype
-                sub_abs += eoff.to_u64()
-            }
+            let .Some(st) = resolve_layout_subtable(
+                bytes,
+                l_abs,
+                ltype,
+                si,
+                header.table_end,
+                false,
+                true,
+            ) else { continue }
+            let sub_abs = st.0
+            let eff_type = st.1
             if eff_type != 2u16 { continue }
-            if parse_gpos_pair_pos(bytes, sub_abs, table_end) is .Some(sub) {
+            if parse_gpos_pair_pos(bytes, sub_abs, header.table_end) is .Some(sub) {
                 subtables.push(move sub)
             }
         }
@@ -1134,57 +1187,42 @@ priv fn parse_gsub(
     mut ligatures: Vec<LigatureRule>,
     mut ligature_index: Map<u16, Vec<u32>>,
 ) {
-    if span.length < 10 { return }
-    let table_off = span.offset
-    let table_end = span.offset + span.length
-    let .Some(major) = try_u16_be(bytes, table_off) else { return }
-    if major != 1u16 { return }
-    let .Some(sl_rel) = try_u16_be(bytes, table_off + 4) else { return }
-    let .Some(fl_rel) = try_u16_be(bytes, table_off + 6) else { return }
-    let .Some(ll_rel) = try_u16_be(bytes, table_off + 8) else { return }
-
+    let .Some(header) = parse_layout_header(bytes, span) else { return }
     let lookup_indices = collect_feature_lookups(
         bytes,
-        table_off,
-        table_end,
-        sl_rel.to_u64(),
-        fl_rel.to_u64(),
+        header.table_off,
+        header.table_end,
+        header.sl_rel,
+        header.fl_rel,
         TAG_FEAT_LIGA,
     )
     if lookup_indices.is_empty() { return }
 
-    let ll_abs = table_off + ll_rel.to_u64()
-    if ll_abs + 2 > table_end { return }
-    let .Some(lookup_count) = try_u16_be(bytes, ll_abs) else { return }
-    let lc = lookup_count.to_u64()
-    if ll_abs + 2 + lc * 2 > table_end { return }
-
     for li in lookup_indices {
-        if li.to_u64() >= lc { continue }
-        let .Some(lrel) = try_u16_be(bytes, ll_abs + 2 + li.to_u64() * 2) else { continue }
-        let l_abs = ll_abs + lrel.to_u64()
-        if l_abs + 6 > table_end { continue }
-        let .Some(ltype) = try_u16_be(bytes, l_abs) else { continue }
-        let .Some(sc_u16) = try_u16_be(bytes, l_abs + 4) else { continue }
-        let sc = sc_u16.to_u64()
-        if l_abs + 6 + sc * 2 > table_end { continue }
-
+        let .Some(lk) = layout_lookup_at(bytes, header, li) else { continue }
+        let l_abs = lk.0
+        let ltype = lk.1
+        let sc = lk.2
         for si in 0..sc {
-            let .Some(srel) = try_u16_be(bytes, l_abs + 6 + si * 2) else { continue }
-            let sub_abs = l_abs + srel.to_u64()
-            let eff_type = ltype
-            // GSUB Extension is LookupType 7 (and also accept 9 defensively)
-            if eff_type == 7u16 || eff_type == 9u16 {
-                if sub_abs + 8 > table_end { continue }
-                let .Some(efmt) = try_u16_be(bytes, sub_abs) else { continue }
-                let .Some(etype) = try_u16_be(bytes, sub_abs + 2) else { continue }
-                let .Some(eoff) = try_u32_be(bytes, sub_abs + 4) else { continue }
-                if efmt != 1u16 { continue }
-                eff_type = etype
-                sub_abs += eoff.to_u64()
-            }
+            let .Some(st) = resolve_layout_subtable(
+                bytes,
+                l_abs,
+                ltype,
+                si,
+                header.table_end,
+                true,
+                true,
+            ) else { continue }
+            let sub_abs = st.0
+            let eff_type = st.1
             if eff_type != 4u16 { continue }
-            parse_gsub_ligature_subtable(bytes, sub_abs, table_end, mut ligatures, mut ligature_index)
+            parse_gsub_ligature_subtable(
+                bytes,
+                sub_abs,
+                header.table_end,
+                mut ligatures,
+                mut ligature_index,
+            )
         }
     }
 }
@@ -1335,6 +1373,20 @@ priv fn binary_search_kern(pairs: [KernPair], key: u32) -> Option<i16> {
     .None
 }
 
+priv fn gpos_class_delta(sfnt: [u8], cs: GposClassSub, rpos: u64) -> i32 {
+    let d1 = if cs.has_x1 {
+        ((sfnt[rpos + cs.off_x1].to_u16() << 8u16) | sfnt[rpos + cs.off_x1 + 1].to_u16()).to_i16().to_i32()
+    } else {
+        0
+    }
+    let d2 = if cs.has_x2 {
+        ((sfnt[rpos + cs.off_x2].to_u16() << 8u16) | sfnt[rpos + cs.off_x2 + 1].to_u16()).to_i16().to_i32()
+    } else {
+        0
+    }
+    d1 + d2
+}
+
 priv fn gpos_subtable_kern(sfnt: [u8], sub: GposSubtable, left_gid: u16, right_gid: u16) -> Option<i16> {
     match sub {
         .Pairs(pairs) => {
@@ -1349,17 +1401,7 @@ priv fn gpos_subtable_kern(sfnt: [u8], sub: GposSubtable, left_gid: u16, right_g
             let idx = c1.to_u64() * cs.class2_count.to_u64() + c2.to_u64()
             let rpos = cs.values_offset + idx * cs.stride
             if !has_bytes(sfnt, rpos, cs.stride) { return .Some(0) }
-            let d1 = if cs.has_x1 {
-                ((sfnt[rpos + cs.off_x1].to_u16() << 8u16) | sfnt[rpos + cs.off_x1 + 1].to_u16()).to_i16().to_i32()
-            } else {
-                0
-            }
-            let d2 = if cs.has_x2 {
-                ((sfnt[rpos + cs.off_x2].to_u16() << 8u16) | sfnt[rpos + cs.off_x2 + 1].to_u16()).to_i16().to_i32()
-            } else {
-                0
-            }
-            .Some(std.num.clamp(d1 + d2, -32768, 32767).to_i16())
+            .Some(std.num.clamp(gpos_class_delta(sfnt, cs, rpos), -32768, 32767).to_i16())
         }
     }
 }
@@ -1432,20 +1474,8 @@ priv fn collect_ascii_complex_gsub_mask(
     span: TableSpan,
     ascii_gids: [u16; 128],
 ) -> (u64, u64) {
-    if span.length < 10 { return (0u64, 0u64) }
-    let table_off = span.offset
-    let table_end = span.offset + span.length
-    let .Some(major) = try_u16_be(bytes, table_off) else { return (0u64, 0u64) }
-    if major != 1u16 { return (0u64, 0u64) }
-    let .Some(sl_rel) = try_u16_be(bytes, table_off + 4) else { return (0u64, 0u64) }
-    let .Some(fl_rel) = try_u16_be(bytes, table_off + 6) else { return (0u64, 0u64) }
-    let .Some(ll_rel) = try_u16_be(bytes, table_off + 8) else { return (0u64, 0u64) }
-
-    let ll_abs = table_off + ll_rel.to_u64()
-    if ll_abs + 2 > table_end { return (0u64, 0u64) }
-    let .Some(lookup_count) = try_u16_be(bytes, ll_abs) else { return (0u64, 0u64) }
-    let lc = lookup_count.to_u64()
-    if ll_abs + 2 + lc * 2 > table_end { return (0u64, 0u64) }
+    let .Some(header) = parse_layout_header(bytes, span) else { return (0u64, 0u64) }
+    let table_end = header.table_end
 
     let features: [u32; 4] = [TAG_FEAT_CALT, TAG_FEAT_CLIG, TAG_FEAT_RCLT, TAG_FEAT_RLIG]
     let mask_lo: u64 = 0u64
@@ -1453,35 +1483,29 @@ priv fn collect_ascii_complex_gsub_mask(
     for feat in features {
         let lidxs = collect_feature_lookups(
             bytes,
-            table_off,
+            header.table_off,
             table_end,
-            sl_rel.to_u64(),
-            fl_rel.to_u64(),
+            header.sl_rel,
+            header.fl_rel,
             feat,
         )
         for li in lidxs {
-            if li.to_u64() >= lc { continue }
-            let .Some(lrel) = try_u16_be(bytes, ll_abs + 2 + li.to_u64() * 2) else { continue }
-            let l_abs = ll_abs + lrel.to_u64()
-            if l_abs + 6 > table_end { continue }
-            let .Some(ltype) = try_u16_be(bytes, l_abs) else { continue }
-            let .Some(sc_u16) = try_u16_be(bytes, l_abs + 4) else { continue }
-            let sc = sc_u16.to_u64()
-            if l_abs + 6 + sc * 2 > table_end { continue }
-
+            let .Some(lk) = layout_lookup_at(bytes, header, li) else { continue }
+            let l_abs = lk.0
+            let ltype = lk.1
+            let sc = lk.2
             for si in 0..sc {
-                let .Some(srel) = try_u16_be(bytes, l_abs + 6 + si * 2) else { continue }
-                let sub_abs = l_abs + srel.to_u64()
-                let eff_type = ltype
-                if eff_type == 7u16 || eff_type == 9u16 {
-                    if sub_abs + 8 > table_end { continue }
-                    let .Some(efmt) = try_u16_be(bytes, sub_abs) else { continue }
-                    let .Some(etype) = try_u16_be(bytes, sub_abs + 2) else { continue }
-                    let .Some(eoff) = try_u32_be(bytes, sub_abs + 4) else { continue }
-                    if efmt != 1u16 { continue }
-                    eff_type = etype
-                    sub_abs += eoff.to_u64()
-                }
+                let .Some(st) = resolve_layout_subtable(
+                    bytes,
+                    l_abs,
+                    ltype,
+                    si,
+                    table_end,
+                    true,
+                    true,
+                ) else { continue }
+                let sub_abs = st.0
+                let eff_type = st.1
                 if sub_abs + 4 > table_end { continue }
                 let .Some(fmt) = try_u16_be(bytes, sub_abs) else { continue }
                 if eff_type == 6u16 && fmt == 3u16 {
@@ -1516,6 +1540,16 @@ priv fn collect_ascii_complex_gsub_mask(
     (mask_lo, mask_hi)
 }
 
+priv fn kern_pairs_lower_bound(pairs: [KernPair], base_key: u32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = pairs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pairs[mid].key < base_key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 priv fn build_ascii_kern_table(sfnt: [u8], f: Font) -> Vec<i16> {
     let tbl: Vec<i16> = Vec.filled(128 * 128, 0)
     let any_nonzero = false
@@ -1540,14 +1574,7 @@ priv fn build_ascii_kern_table(sfnt: [u8], f: Font) -> Vec<i16> {
                             let lg = f.ascii_gids[lc]
                             if lg == 0u16 { continue }
                             let base_key = lg.to_u32() << 16u32
-                            // Binary search lower bound for lg
-                            let lo: u64 = 0
-                            let hi: u64 = pairs.len()
-                            while lo < hi {
-                                let mid = lo + (hi - lo) / 2
-                                if pairs[mid].key < base_key { lo = mid + 1 } else { hi = mid }
-                            }
-                            let idx = lo
+                            let idx = kern_pairs_lower_bound(pairs, base_key)
                             while idx < pairs.len() && (pairs[idx].key >> 16u32) == lg.to_u32() {
                                 let rg = (pairs[idx].key & 0xFFFFu32).to_u16()
                                 if gid_to_ascii.lookup(rg) is .Some(rc_u8) {
@@ -1600,17 +1627,7 @@ priv fn build_ascii_kern_table(sfnt: [u8], f: Font) -> Vec<i16> {
                                 if c2 >= cs.class2_count { continue }
                                 let rpos = row_off + c2.to_u64() * cs.stride
                                 if !has_bytes(sfnt, rpos, cs.stride) { continue }
-                                let d1 = if cs.has_x1 {
-                                    ((sfnt[rpos + cs.off_x1].to_u16() << 8u16) | sfnt[rpos + cs.off_x1 + 1].to_u16()).to_i16().to_i32()
-                                } else {
-                                    0
-                                }
-                                let d2 = if cs.has_x2 {
-                                    ((sfnt[rpos + cs.off_x2].to_u16() << 8u16) | sfnt[rpos + cs.off_x2 + 1].to_u16()).to_i16().to_i32()
-                                } else {
-                                    0
-                                }
-                                let delta = d1 + d2
+                                let delta = gpos_class_delta(sfnt, cs, rpos)
                                 if delta != 0 {
                                     let cell = tbl_row + rc
                                     let sum = tbl[cell].to_i32() + delta
@@ -1629,13 +1646,7 @@ priv fn build_ascii_kern_table(sfnt: [u8], f: Font) -> Vec<i16> {
             let lg = f.ascii_gids[lc]
             if lg == 0u16 { continue }
             let base_key = lg.to_u32() << 16u32
-            let lo: u64 = 0
-            let hi: u64 = pairs.len()
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2
-                if pairs[mid].key < base_key { lo = mid + 1 } else { hi = mid }
-            }
-            let idx = lo
+            let idx = kern_pairs_lower_bound(pairs, base_key)
             while idx < pairs.len() && (pairs[idx].key >> 16u32) == lg.to_u32() {
                 let rg = (pairs[idx].key & 0xFFFFu32).to_u16()
                 if gid_to_ascii.lookup(rg) is .Some(rc_u8) {
