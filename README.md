@@ -1,5 +1,7 @@
 # blood-font-raster (`font_raster`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-font-raster.svg)](https://bloodpkg.org/pkg/adonm/blood-font-raster/)
+
 Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI, zero `unsafe`) TrueType/OpenType/WOFF font engine providing an analytic anti-aliased Bézier glyph rasterizer, bounded `GlyphCache` + `ShapedRunCache`, single-open batch `fibrin` shaping, and a CSS `font-family` `FaceSet`.
 
 ## The Pure-Blood Font Trilogy
