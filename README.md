@@ -1,3 +1,5 @@
+> **Archived:** Consolidated into [`adonm/blood-font`](https://github.com/adonm/blood-font) (`pkg/font_raster`). Existing commits remain available for pinned references.
+
 # blood-font-raster (`font_raster`)
 
 [![BloodPkg](https://bloodpkg.org/badge/adonm/blood-font-raster.svg)](https://bloodpkg.org/pkg/adonm/blood-font-raster/)
