@@ -22,7 +22,7 @@ Pure-[Blood](https://github.com/anomalyco/blood) (`caps: []`, zero FFI, zero `un
 
 ## Installation
 
-Add `font_raster` to your Blood package (targets Blood `v0.0.25`):
+Add `font_raster` to your Blood package (targets Blood `v0.0.28`):
 
 ```sh
 blood pkg add --name font_raster github:adonm/blood-font-raster@v0.2.0

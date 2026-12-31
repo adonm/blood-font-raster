@@ -3,10 +3,11 @@ Package {
     version: "0.2.0"
     caps: []
     test_caps: [.Fs]
+    toolchain: "0.0.28"
     deps: [
         Dep {
             name: "woff"
-            source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.2" }
+            source: .Git { url: "https://github.com/adonm/blood-woff.git", rev: "8d6b976e19551f24504da0d892c383603df3ffe5" }
         }
         Dep {
             name: "shape"
